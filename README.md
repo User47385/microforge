@@ -399,9 +399,12 @@ MFO_GPU_DEVICE=1 mforge --no-admin gpu-check
 ## 构建与发布
 
 ```bash
-# 极限优化构建（Linux）
-RUSTFLAGS="-C target-cpu=native -C panic=abort -C relocation-model=static \
+# 通用云主机构建（推荐发布/云卡：x86-64-v3，AMD EPYC / Intel Haswell+ 均兼容）
+RUSTFLAGS="-C target-cpu=x86-64-v3 -C panic=abort -C relocation-model=static \
   -C link-arg=-no-pie -C strip=symbols" cargo build --release
+
+# 仅本机加速（-C target-cpu=native；会生成 XOP/TBM/FMA4 等本机指令，
+# 跨机器复制可能 Illegal instruction，云主机务必用上面的 v3 构建）
 
 # 便携目录（二进制 + 示例语料 + 启动脚本）
 ./scripts/build-portable.sh
@@ -412,7 +415,7 @@ RUSTFLAGS="-C target-cpu=native -C panic=abort -C relocation-model=static \
 # GPU 单文件
 ./scripts/build-gpu.sh
 
-# 针对本机 CPU 的极限构建（-C target-cpu=native，勿跨机复制）
+# 针对本机 CPU 的极限构建（-C target-cpu=native，仅本机使用，勿跨机复制）
 ./scripts/build-native.sh
 ```
 
