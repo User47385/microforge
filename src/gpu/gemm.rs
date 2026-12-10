@@ -1593,6 +1593,7 @@ fn attn_ref_bwd(
 fn run_checks(ctx: &ClCtx) -> Result<String, String> {
     let mut out = String::new();
     out.push_str(&format!("设备: {} {}\n", ctx.vendor, ctx.name));
+    eprintln!("[gpu-check] 设备: {} {}", ctx.vendor, ctx.name);
 
     let (m, n, k) = (37usize, 53usize, 29usize);
     let a: Vec<f32> = (0..m * k).map(|i| ((i * 7 + 3) % 17) as f32 * 0.1 - 0.8).collect();
@@ -1610,6 +1611,7 @@ fn run_checks(ctx: &ClCtx) -> Result<String, String> {
         }
     }
     let e_nt = max_diff(&c, &refc);
+    eprintln!("[gpu-check] gemm_nt 完成");
     out.push_str(&format!("gemm_nt f32 最大误差 {:.3e}\n", e_nt));
     if e_nt > 3e-3 {
         return Err(format!("gemm_nt 自检失败，误差 {e_nt}"));
@@ -1628,6 +1630,7 @@ fn run_checks(ctx: &ClCtx) -> Result<String, String> {
         }
     }
     let e_nn = max_diff(&c2, &ref2);
+    eprintln!("[gpu-check] gemm_nn 完成");
     out.push_str(&format!("gemm_nn f32 最大误差 {:.3e}\n", e_nn));
     if e_nn > 3e-3 {
         return Err(format!("gemm_nn 自检失败，误差 {e_nn}"));
@@ -1646,6 +1649,7 @@ fn run_checks(ctx: &ClCtx) -> Result<String, String> {
         }
     }
     let e_tn = max_diff(&c3, &ref3);
+    eprintln!("[gpu-check] gemm_tn 完成");
     out.push_str(&format!("gemm_tn f32 最大误差 {:.3e}\n", e_tn));
     if e_tn > 3e-3 {
         return Err(format!("gemm_tn 自检失败，误差 {e_tn}"));
@@ -1703,52 +1707,56 @@ fn run_checks(ctx: &ClCtx) -> Result<String, String> {
     }
 
     // Fused attention (forward + backward) against the CPU reference.
-    let (ab, at, acap, ad, anh, ahd) = (2usize, 5usize, 8usize, 8usize, 2usize, 4usize);
-    let total = ab * at * ad;
-    let q: Vec<f32> = (0..total).map(|i| ((i * 11 + 3) % 19) as f32 * 0.07 - 0.5).collect();
-    let kk: Vec<f32> = (0..ab * acap * ad)
-        .map(|i| ((i * 7 + 5) % 23) as f32 * 0.05 - 0.4)
-        .collect();
-    let vv: Vec<f32> = (0..ab * acap * ad)
-        .map(|i| ((i * 13 + 1) % 29) as f32 * 0.04 - 0.3)
-        .collect();
-    let scale = 1.0f32 / (ahd as f32).sqrt();
-    let ref_ctx = attn_ref_fwd(&q, &kk, &vv, ab, at, acap, ad, anh, ahd, scale);
-    let mut gpu_ctx = vec![0.0f32; total];
-    unsafe {
-        ctx.attention_fwd_impl(
-            &q, &kk, &vv, &mut gpu_ctx, ab, at, acap, ad, anh, ahd, scale,
-        )?
-    };
-    let e_attn = max_diff(&gpu_ctx, &ref_ctx);
-    out.push_str(&format!("attention_fwd 最大误差 {:.3e}\n", e_attn));
-    if e_attn > 1e-2 {
-        return Err(format!("attention_fwd 自检失败，误差 {e_attn}"));
-    }
+    if std::env::var_os("MFO_GPU_SKIP_ATTN_CHECK").is_none() {
+        eprintln!("[gpu-check] attention 自检开始（卡住可 MFO_GPU_SKIP_ATTN_CHECK=1 跳过）");
+        let (ab, at, acap, ad, anh, ahd) = (2usize, 5usize, 8usize, 8usize, 2usize, 4usize);
+        let total = ab * at * ad;
+        let q: Vec<f32> = (0..total).map(|i| ((i * 11 + 3) % 19) as f32 * 0.07 - 0.5).collect();
+        let kk: Vec<f32> = (0..ab * acap * ad)
+            .map(|i| ((i * 7 + 5) % 23) as f32 * 0.05 - 0.4)
+            .collect();
+        let vv: Vec<f32> = (0..ab * acap * ad)
+            .map(|i| ((i * 13 + 1) % 29) as f32 * 0.04 - 0.3)
+            .collect();
+        let scale = 1.0f32 / (ahd as f32).sqrt();
+        let ref_ctx = attn_ref_fwd(&q, &kk, &vv, ab, at, acap, ad, anh, ahd, scale);
+        let mut gpu_ctx = vec![0.0f32; total];
+        unsafe {
+            ctx.attention_fwd_impl(
+                &q, &kk, &vv, &mut gpu_ctx, ab, at, acap, ad, anh, ahd, scale,
+            )?
+        };
+        let e_attn = max_diff(&gpu_ctx, &ref_ctx);
+        out.push_str(&format!("attention_fwd 最大误差 {:.3e}\n", e_attn));
+        if e_attn > 1e-2 {
+            return Err(format!("attention_fwd 自检失败，误差 {e_attn}"));
+        }
 
-    let dctx: Vec<f32> = (0..total).map(|i| ((i * 5 + 2) % 17) as f32 * 0.03 - 0.2).collect();
-    let (rdq, rdk, rdv) = attn_ref_bwd(&q, &dctx, &kk, &vv, ab, at, acap, ad, anh, ahd, scale);
-    let mut gdq = vec![0.0f32; total];
-    let mut gdk = vec![0.0f32; ab * acap * ad];
-    let mut gdv = vec![0.0f32; ab * acap * ad];
-    unsafe {
-        ctx.attention_bwd_impl(
-            &q, &dctx, &kk, &vv, &mut gdq, &mut gdk, &mut gdv, ab, at, acap, ad, anh, ahd, scale,
-        )?
-    };
-    let e_dq = max_diff(&gdq, &rdq);
-    let e_dk = max_diff(&gdk, &rdk);
-    let e_dv = max_diff(&gdv, &rdv);
-    out.push_str(&format!(
-        "attention_bwd 最大误差 dq {:.3e} dk {:.3e} dv {:.3e}\n",
-        e_dq, e_dk, e_dv
-    ));
-    if e_dq > 2e-2 || e_dk > 2e-2 || e_dv > 2e-2 {
-        return Err(format!(
-            "attention_bwd 自检失败，误差 dq {e_dq} dk {e_dk} dv {e_dv}"
+        let dctx: Vec<f32> = (0..total).map(|i| ((i * 5 + 2) % 17) as f32 * 0.03 - 0.2).collect();
+        let (rdq, rdk, rdv) = attn_ref_bwd(&q, &dctx, &kk, &vv, ab, at, acap, ad, anh, ahd, scale);
+        let mut gdq = vec![0.0f32; total];
+        let mut gdk = vec![0.0f32; ab * acap * ad];
+        let mut gdv = vec![0.0f32; ab * acap * ad];
+        unsafe {
+            ctx.attention_bwd_impl(
+                &q, &dctx, &kk, &vv, &mut gdq, &mut gdk, &mut gdv, ab, at, acap, ad, anh, ahd, scale,
+            )?
+        };
+        let e_dq = max_diff(&gdq, &rdq);
+        let e_dk = max_diff(&gdk, &rdk);
+        let e_dv = max_diff(&gdv, &rdv);
+        out.push_str(&format!(
+            "attention_bwd 最大误差 dq {:.3e} dk {:.3e} dv {:.3e}\n",
+            e_dq, e_dk, e_dv
         ));
-    }
+        if e_dq > 2e-2 || e_dk > 2e-2 || e_dv > 2e-2 {
+            return Err(format!(
+                "attention_bwd 自检失败，误差 dq {e_dq} dk {e_dk} dv {e_dv}"
+            ));
+        }
 
+    }
+    eprintln!("[gpu-check] multi_gemm 一致性测试开始");
     // Batched multi-GEMM must match the single-GEMM path bit-for-bit.
     let b2: Vec<f32> = (0..n * k).map(|i| ((i * 11 + 5) % 19) as f32 * 0.07 - 0.4).collect();
     let b3: Vec<f32> = (0..n * k).map(|i| ((i * 13 + 7) % 23) as f32 * 0.05 - 0.3).collect();
@@ -1774,6 +1782,7 @@ fn run_checks(ctx: &ClCtx) -> Result<String, String> {
         )?;
     }
     let e_multi_nt = max_diff(&s1, &u1).max(max_diff(&s2, &u2)).max(max_diff(&s3, &u3));
+    eprintln!("[gpu-check] multi_nt 完成");
     out.push_str(&format!("multi_gemm_nt 与单发差异 {:.3e}\n", e_multi_nt));
     if e_multi_nt > 0.0 {
         return Err(format!("multi_gemm_nt 与单发不一致: {e_multi_nt}"));
@@ -1803,6 +1812,7 @@ fn run_checks(ctx: &ClCtx) -> Result<String, String> {
         )?;
     }
     let e_multi_tn = max_diff(&w1, &v1).max(max_diff(&w2, &v2));
+    eprintln!("[gpu-check] multi_tn 完成");
     out.push_str(&format!("multi_gemm_tn 与单发差异 {:.3e}\n", e_multi_tn));
     if e_multi_tn > 0.0 {
         return Err(format!("multi_gemm_tn 与单发不一致: {e_multi_tn}"));

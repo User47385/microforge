@@ -389,8 +389,10 @@ pub(crate) fn setup_gpu_only() -> Result<()> {
     }
     std::env::set_var("MFO_GPU_TRANSFORMER", "1");
     std::env::set_var("MFO_GPU_ONLY", "1");
+    // Attention kernels use atomics and are not stable on every driver; keep
+    // them opt-in even in pure-GPU mode.  Set MFO_GPU_ATTN=1 to enable.
     if std::env::var_os("MFO_GPU_ATTN").is_none() {
-        std::env::set_var("MFO_GPU_ATTN", "1");
+        std::env::set_var("MFO_GPU_ATTN", "0");
     }
     if std::env::var_os("MFO_GPU_SPLIT").is_none() {
         std::env::set_var("MFO_GPU_SPLIT", "1.0");

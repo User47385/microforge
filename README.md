@@ -355,6 +355,7 @@ MFO_GPU_DEVICE=1 mforge --no-admin gpu-check
 | `MFO_2D=0` | 关闭前向 GEMM 2D（行×输出列）多核切分 |
 | `MFO_PAR=<n>` | 强制并行块数（调试/复现用；不同 n 会改变归约顺序） |
 | `MFO_GPU_FORCE=1` | 在老 GCN 上强制启用 GPU Transformer（默认自动回 CPU） |
+| `MFO_GPU_SKIP_ATTN_CHECK=1` | `gpu-check` 跳过 attention 自检（驱动卡住时定位用） |
 | `MFO_NO_POOL=1` | 回退到旧线程调度（A/B 调试） |
 | `MFO_NO_PRIORITY=1` | 跳过提权/亲和设置（便于多核扩展性测试） |
 | `--no-admin`（命令行参数） | 跳过管理员/提权要求 |
