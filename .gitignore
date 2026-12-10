@@ -1,0 +1,19 @@
+/target
+/runs/*
+!/runs/.gitkeep
+*.tmp
+
+# local CUDA dev/scratch artifacts
+/.cargo-home/
+/.cuda-pkgs/
+/.ptxgen/
+/.kerneltest
+/.kerneltest.cpp
+
+# local Rust toolchain used for CI-style checks
+.toolchain/
+# build/test logs
+*.log
+
+# wine test prefix
+.winepfx/

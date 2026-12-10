@@ -1,0 +1,39 @@
+[
+  {
+    "op": "MlpShard",
+    "input_desc": [
+      {"name": "weights", "type": ["float"], "format": ["ND"]},
+      {"name": "samples", "type": ["float"], "format": ["ND"]},
+      {"name": "meta", "type": ["int32"], "format": ["ND"]},
+      {"name": "in_dims", "type": ["int32"], "format": ["ND"]},
+      {"name": "out_dims", "type": ["int32"], "format": ["ND"]},
+      {"name": "w_offs", "type": ["int32"], "format": ["ND"]},
+      {"name": "b_offs", "type": ["int32"], "format": ["ND"]},
+      {"name": "act_offs", "type": ["int32"], "format": ["ND"]},
+      {"name": "scalars", "type": ["int32"], "format": ["ND"]}
+    ],
+    "output_desc": [
+      {"name": "grads", "type": ["float"], "format": ["ND"]},
+      {"name": "loss", "type": ["float"], "format": ["ND"]}
+    ],
+    "attr": []
+  },
+  {
+    "op": "MlpPredict",
+    "input_desc": [
+      {"name": "weights", "type": ["float"], "format": ["ND"]},
+      {"name": "samples", "type": ["float"], "format": ["ND"]},
+      {"name": "meta", "type": ["int32"], "format": ["ND"]},
+      {"name": "in_dims", "type": ["int32"], "format": ["ND"]},
+      {"name": "out_dims", "type": ["int32"], "format": ["ND"]},
+      {"name": "w_offs", "type": ["int32"], "format": ["ND"]},
+      {"name": "b_offs", "type": ["int32"], "format": ["ND"]},
+      {"name": "act_offs", "type": ["int32"], "format": ["ND"]},
+      {"name": "scalars", "type": ["int32"], "format": ["ND"]}
+    ],
+    "output_desc": [
+      {"name": "preds", "type": ["float"], "format": ["ND"]}
+    ],
+    "attr": []
+  }
+]
