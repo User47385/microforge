@@ -1231,7 +1231,7 @@ pub(crate) fn linear_bwd_w_multi(
     o: usize,
     i: usize,
 ) -> bool {
-    if !enabled() || broken() || gws.is_empty() || gws.len() != dys.len() || !min_work(n, o, i) {
+    if !bwd_gpu_enabled() || !enabled() || broken() || gws.is_empty() || gws.len() != dys.len() || !min_work(n, o, i) {
         return false;
     }
     let add = !crate::transformer::fresh_grads();
@@ -1276,7 +1276,7 @@ pub(crate) fn linear_bwd_x(
     o: usize,
     i: usize,
 ) -> bool {
-    if !enabled() || broken() || !min_work(n, o, i) {
+    if !bwd_gpu_enabled() || !enabled() || broken() || !min_work(n, o, i) {
         return false;
     }
     let ok = with_ctx(|ctx| unsafe { ctx.gemm_nn(n, i, o, dy, w, dx, false) })
@@ -1300,7 +1300,7 @@ pub(crate) fn linear_bwd_w(
     o: usize,
     i: usize,
 ) -> bool {
-    if !enabled() || broken() || !min_work(n, o, i) {
+    if !bwd_gpu_enabled() || !enabled() || broken() || !min_work(n, o, i) {
         return false;
     }
     let ok = with_ctx(|ctx| unsafe { ctx.gemm_tn(o, i, n, dy, x, gw, !crate::transformer::fresh_grads()) })
@@ -1317,6 +1317,22 @@ const MAXCAP: usize = 2048;
 
 static GPU_BROKEN: AtomicBool = AtomicBool::new(false);
 static PARAM_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Set when the measured GPU is slower than the CPU for this machine: backward
+/// GEMMs stay on the CPU (forward hybrid still lets the GPU contribute).
+static AUTO_BWD_CPU: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_auto_bwd_cpu(v: bool) {
+    AUTO_BWD_CPU.store(v, Ordering::Relaxed);
+}
+
+fn bwd_gpu_enabled() -> bool {
+    if std::env::var("MFO_GPU_BWD").map(|v| v == "0").unwrap_or(false) {
+        return false;
+    }
+    let strict = std::env::var_os("MFO_GPU_ONLY").is_some()
+        || std::env::var("MFO_GPU_FORCE").map(|v| v != "0").unwrap_or(false);
+    !(AUTO_BWD_CPU.load(Ordering::Relaxed) && !strict)
+}
 
 /// Called after every optimizer step: invalidates cached device weights.
 pub(crate) fn bump_param_generation() {

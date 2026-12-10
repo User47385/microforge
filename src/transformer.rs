@@ -551,29 +551,41 @@ fn gpu_split_fraction() -> f32 {
         let w: Vec<f32> = (0..o * i).map(|k| ((k * 17 % 97) as f32) * 0.001 - 0.05).collect();
         let x: Vec<f32> = (0..n * i).map(|k| ((k * 13 % 89) as f32) * 0.001 - 0.04).collect();
         let mut y = vec![0.0f32; n * o];
-        let t_cpu = {
+        // Warm up once, then take the best of 3 runs to suppress noise.
+        let _ = crate::gpu::gemm::linear_fwd(&w, &x, &mut y, n, o, i);
+        linear_fwd_cpu(&w, &x, &mut y, n, o, i);
+        let mut t_cpu = f64::INFINITY;
+        let mut t_gpu = f64::INFINITY;
+        for _ in 0..3 {
             let t = std::time::Instant::now();
             linear_fwd_cpu(&w, &x, &mut y, n, o, i);
-            t.elapsed().as_secs_f64()
-        };
-        let t_gpu = {
+            t_cpu = t_cpu.min(t.elapsed().as_secs_f64());
             let t = std::time::Instant::now();
             if !crate::gpu::gemm::linear_fwd(&w, &x, &mut y, n, o, i) {
                 return 0.0;
             }
-            t.elapsed().as_secs_f64()
-        };
+            t_gpu = t_gpu.min(t.elapsed().as_secs_f64());
+        }
         if !(t_cpu.is_finite() && t_gpu.is_finite()) || t_cpu + t_gpu <= 0.0 {
             return 0.5;
         }
-        let frac = t_cpu / (t_cpu + t_gpu);
+        let gpu_slower = t_gpu > t_cpu;
+        let frac = if gpu_slower {
+            // Weak/old device: per-kernel sync overhead dominates, so cap its
+            // share low and keep backward GEMMs on the CPU.
+            (t_cpu / (t_cpu + t_gpu)).clamp(0.10, 0.25)
+        } else {
+            (t_cpu / (t_cpu + t_gpu)).clamp(0.5, 0.95)
+        };
+        crate::gpu::gemm::set_auto_bwd_cpu(t_gpu > t_cpu * 1.2);
         eprintln!(
-            "GPU/CPU 自动切分: cpu {:.2}ms gpu {:.2}ms -> GPU 占比 {:.2}",
+            "GPU/CPU 自动切分: cpu {:.2}ms gpu {:.2}ms -> GPU 占比 {:.2}，反向 {}",
             t_cpu * 1e3,
             t_gpu * 1e3,
-            frac
+            frac,
+            if t_gpu > t_cpu * 1.2 { "回 CPU" } else { "用 GPU" }
         );
-        frac.clamp(0.05, 0.95) as f32
+        frac as f32
     })
 }
 
