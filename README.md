@@ -352,6 +352,9 @@ MFO_GPU_DEVICE=1 mforge --no-admin gpu-check
 | `MFO_GPU_MULTI=0` | 关闭多 GEMM 批量入队 |
 | `MFO_GPU_ATTN=1/0` | GPU attention 开关（默认关） |
 | `MFO_AVX512=0` | 关闭 AVX-512（默认启用，带自校验） |
+| `MFO_2D=0` | 关闭前向 GEMM 2D（行×输出列）多核切分 |
+| `MFO_PAR=<n>` | 强制并行块数（调试/复现用；不同 n 会改变归约顺序） |
+| `MFO_GPU_FORCE=1` | 在老 GCN 上强制启用 GPU Transformer（默认自动回 CPU） |
 | `MFO_NO_POOL=1` | 回退到旧线程调度（A/B 调试） |
 | `MFO_NO_PRIORITY=1` | 跳过提权/亲和设置（便于多核扩展性测试） |
 | `--no-admin`（命令行参数） | 跳过管理员/提权要求 |
@@ -458,8 +461,8 @@ microforge/
 
 - Transformer 的 GPU 路径基于 **OpenCL**；CUDA / MUSA / Ascend 当前主要覆盖 MLP kernel，
   其 Transformer 训练需要设备侧 OpenCL 可用，否则回退 CPU；
-- 老 GCN（如 Radeon R7/R9 一代）上 GPU attention 反向使用原子操作可能触发驱动 reset，
-  建议保持 `MFO_GPU_ATTN=0`；
+- 老 GCN（如 Radeon R7/R9 一代）上驱动长时间运行不稳定：程序会**自动检测并回退 CPU**
+  （如需强制启用 GPU：`MFO_GPU_FORCE=1`）；GPU attention 也建议保持关闭；
 - f16/AMP kernel 已实现并参与自检，但尚未默认接入训练（精度策略仍在验证）；
 - 分布式训练目前是数据并行的最小实现，不支持张量并行 / 流水并行；
 - 未提供预训练权重；本仓库聚焦“训练器”本身；

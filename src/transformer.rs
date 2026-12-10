@@ -602,6 +602,100 @@ fn hybrid_rows(n: usize) -> Option<usize> {
     }
 }
 
+#[inline]
+fn tile_bounds(len: usize, tiles: usize, idx: usize) -> (usize, usize) {
+    let q = len / tiles;
+    let rem = len % tiles;
+    let lo = idx * q + idx.min(rem);
+    let hi = lo + q + usize::from(idx < rem);
+    (lo, hi)
+}
+
+#[derive(Clone, Copy)]
+struct YMutPtr(*mut f32);
+unsafe impl Send for YMutPtr {}
+unsafe impl Sync for YMutPtr {}
+
+/// Write-only forward projection for one output tile (no `&mut` aliasing).
+#[allow(clippy::too_many_arguments)]
+unsafe fn fwd_tile_raw(
+    w: &[f32],
+    x: &[f32],
+    y: YMutPtr,
+    n: usize,
+    r0: usize,
+    r1: usize,
+    o: usize,
+    i: usize,
+    o0: usize,
+    o1: usize,
+) {
+    let mut rel = r0;
+    while rel + 8 <= r1 {
+        let xs = row8(x, rel, i);
+        for oi in o0..o1 {
+            let d = dot8(&w[oi * i..(oi + 1) * i], &xs);
+            for k in 0..8 {
+                *y.0.add((rel + k) * o + oi) = d[k];
+            }
+        }
+        rel += 8;
+    }
+    while rel + 4 <= r1 {
+        let x0 = &x[rel * i..(rel + 1) * i];
+        let x1 = &x[(rel + 1) * i..(rel + 2) * i];
+        let x2 = &x[(rel + 2) * i..(rel + 3) * i];
+        let x3 = &x[(rel + 3) * i..(rel + 4) * i];
+        for oi in o0..o1 {
+            let d = dot4(&w[oi * i..(oi + 1) * i], x0, x1, x2, x3);
+            for k in 0..4 {
+                *y.0.add((rel + k) * o + oi) = d[k];
+            }
+        }
+        rel += 4;
+    }
+    while rel < r1 {
+        let xr = &x[rel * i..(rel + 1) * i];
+        for oi in o0..o1 {
+            *y.0.add(rel * o + oi) = dot(&w[oi * i..(oi + 1) * i], xr);
+        }
+        rel += 1;
+    }
+    let _ = n;
+}
+
+/// 2-D (row tile × output tile) forward GEMM for many-core machines.
+fn fwd_2d(w: &[f32], x: &[f32], y: &mut [f32], n: usize, o: usize, i: usize) -> bool {
+    if std::env::var("MFO_2D").map(|v| v == "0").unwrap_or(false) {
+        return false;
+    }
+    let total = crate::kernels::par_threads();
+    if total < 4 || n < 64 || o < 64 {
+        return false;
+    }
+    // Balance replicated weight vs activation traffic.
+    let mut rt = ((total as f32) * (n as f32) / (o as f32))
+        .sqrt()
+        .round() as usize;
+    rt = rt.clamp(2, total.min(n / 32));
+    let ot = (total / rt).max(2).min(o / 32);
+    if rt < 2 || ot < 2 {
+        return false;
+    }
+    let units = rt * ot;
+    let yptr = YMutPtr(y.as_mut_ptr());
+    let wref = w;
+    let xref = x;
+    let _ = crate::kernels::par_units(units, move |u| {
+        let rb = u / ot;
+        let ob = u % ot;
+        let (r0, r1) = tile_bounds(n, rt, rb);
+        let (o0, o1) = tile_bounds(o, ot, ob);
+        unsafe { fwd_tile_raw(wref, xref, yptr, n, r0, r1, o, i, o0, o1) };
+    });
+    true
+}
+
 fn linear_fwd(w: &[f32], x: &[f32], y: &mut [f32], n: usize, o: usize, i: usize) {
     #[cfg(feature = "gpu")]
     {
@@ -628,6 +722,9 @@ fn linear_fwd(w: &[f32], x: &[f32], y: &mut [f32], n: usize, o: usize, i: usize)
 
 
 fn linear_fwd_cpu(w: &[f32], x: &[f32], y: &mut [f32], n: usize, o: usize, i: usize) {
+    if fwd_2d(w, x, y, n, o, i) {
+        return;
+    }
     let ob = oi_block(i);
     par_mut1(y, n, o, |_, lo, hi, chunk| {
         let rows = hi - lo;

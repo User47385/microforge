@@ -337,6 +337,10 @@ struct ClCtx {
     f16: bool,
     name: String,
     vendor: String,
+    /// Old GCN (gfx6/7/8-era) AMD parts: the Rusticl/AMD driver is not stable
+    /// enough for long training runs, so the transformer GPU path is disabled
+    /// by default on them (`MFO_GPU_FORCE=1` overrides).
+    legacy_amd: bool,
     kernels: RefCell<HashMap<String, *mut c_void>>,
     free: RefCell<Vec<(*mut c_void, usize)>>,
     /// Persistent device copies of parameter matrices, invalidated by an
@@ -344,6 +348,20 @@ struct ClCtx {
     /// upload per weight per step on AMD/NVIDIA cloud cards.
     wcache: RefCell<HashMap<(usize, usize), (u64, *mut c_void)>>,
     wcache_bytes: std::cell::Cell<usize>,
+}
+
+fn is_legacy_amd(vendor: &str, name: &str) -> bool {
+    if !vendor.to_lowercase().contains("amd") {
+        return false;
+    }
+    let n = name.to_lowercase();
+    [
+        "stoney", "iceland", "carrizo", "tonga", "hawaii", "fiji", "bonaire",
+        "kabini", "kaveri", "mullins", "r2 graphics", "r3 graphics", "r4 graphics",
+        "r5 graphics", "r7 m", "r9 m", "r9 2", "r9 3", "r9 4", "r9 fury",
+    ]
+    .iter()
+    .any(|k| n.contains(k))
 }
 
 unsafe impl Send for ClCtx {}
@@ -407,8 +425,9 @@ impl ClCtx {
                 queue,
                 prog,
                 f16,
-                name,
-                vendor,
+                name: name.clone(),
+                vendor: vendor.clone(),
+                legacy_amd: is_legacy_amd(&vendor, &name),
                 kernels: RefCell::new(HashMap::new()),
                 free: RefCell::new(Vec::new()),
                 wcache: RefCell::new(HashMap::new()),
@@ -1182,7 +1201,22 @@ pub(crate) fn enabled() -> bool {
             return false;
         }
         match with_ctx(|ctx| run_checks(ctx)) {
-            Some(Ok(_)) => true,
+            Some(Ok(_)) => {
+                let legacy_info =
+                    with_ctx(|ctx| Some((ctx.legacy_amd, ctx.name.clone()))).flatten();
+                if let Some((legacy, name)) = legacy_info {
+                    if legacy
+                        && std::env::var("MFO_GPU_FORCE").map(|v| v == "0").unwrap_or(true)
+                    {
+                        eprintln!(
+                            "检测到老 GCN 显卡（{name}）：驱动长跑易崩，自动使用 CPU；\
+                             需强制 GPU 请设置 MFO_GPU_FORCE=1"
+                        );
+                        return false;
+                    }
+                }
+                true
+            }
             Some(Err(e)) => {
                 eprintln!("GPU Transformer 自检失败，回退 CPU: {e}");
                 false

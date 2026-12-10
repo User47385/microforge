@@ -48,6 +48,13 @@ pub fn par_threads() -> usize {
     }
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
+        if let Ok(v) = std::env::var("MFO_PAR") {
+            if let Ok(n) = v.parse::<usize>() {
+                if n > 0 {
+                    return n.min(PAR_HARD_CAP);
+                }
+            }
+        }
         std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
