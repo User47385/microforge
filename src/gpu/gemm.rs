@@ -1240,6 +1240,7 @@ pub(crate) fn linear_fwd_multi(
     o: usize,
     i: usize,
 ) -> bool {
+    if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[gpu] linear_fwd_multi start"); }
     if !enabled() || broken() || ws.is_empty() || ws.len() != ys.len() || !min_work(n, o, i) {
         return false;
     }
@@ -1265,6 +1266,7 @@ pub(crate) fn linear_bwd_w_multi(
     o: usize,
     i: usize,
 ) -> bool {
+    if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[gpu] linear_bwd_w_multi start"); }
     if !bwd_gpu_enabled() || !enabled() || broken() || gws.is_empty() || gws.len() != dys.len() || !min_work(n, o, i) {
         return false;
     }
@@ -1286,6 +1288,7 @@ pub(crate) fn linear_fwd(
     o: usize,
     i: usize,
 ) -> bool {
+    if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[gpu] linear_fwd start"); }
     if !enabled() || broken() || !min_work(n, o, i) {
         return false;
     }
@@ -1310,6 +1313,7 @@ pub(crate) fn linear_bwd_x(
     o: usize,
     i: usize,
 ) -> bool {
+    if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[gpu] linear_bwd_x start"); }
     if !bwd_gpu_enabled() || !enabled() || broken() || !min_work(n, o, i) {
         return false;
     }
@@ -1334,6 +1338,7 @@ pub(crate) fn linear_bwd_w(
     o: usize,
     i: usize,
 ) -> bool {
+    if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[gpu] linear_bwd_w start"); }
     if !bwd_gpu_enabled() || !enabled() || broken() || !min_work(n, o, i) {
         return false;
     }
@@ -1406,6 +1411,7 @@ pub(crate) fn attention_fwd(
     hd: usize,
     scale: f32,
 ) -> bool {
+    if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[gpu] attention_fwd start"); }
     // Fused attention kernels are opt-in: the atomics-based backward hangs
     // some older AMD drivers (GPU reset), so GEMM-only offload is the default.
     if std::env::var_os("MFO_GPU_ATTN").is_none() {
@@ -1447,6 +1453,7 @@ pub(crate) fn attention_bwd(
     hd: usize,
     scale: f32,
 ) -> bool {
+    if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[gpu] attention_bwd start"); }
     if std::env::var_os("MFO_GPU_ATTN").is_none() {
         return false;
     }
