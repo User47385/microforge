@@ -684,6 +684,10 @@ fn max_diff(a: &[f32], b: &[f32]) -> f32 {
 /// Standalone self-check used by `mforge hip-check`.
 pub(crate) fn gpu_check() -> std::result::Result<String, String> {
     let ctx = Ctx::open()?;
+    gpu_check_ctx(&ctx)
+}
+
+fn gpu_check_ctx(ctx: &Ctx) -> std::result::Result<String, String> {
     let mut out = String::new();
     out.push_str(&format!("HIP 设备: {} ({})\n", ctx.name, ctx.arch));
     let shapes = [
@@ -749,13 +753,32 @@ pub(crate) fn gpu_check() -> std::result::Result<String, String> {
     if e > 2e-2 * (1.0 + r.iter().fold(0.0f32, |m, v| m.max(v.abs()))) {
         return Err(format!("gemm_tn 误差过大: {e}"));
     }
-    PROBE.get_or_init(|| Ok(out.clone()));
+    // Weight-cache path (used by forward/backward-x in training).
+    let (wm, wn, wk) = (512usize, 320usize, 128usize);
+    let wa: Vec<f32> = (0..wm * wk).map(|i| ((i * 3 + 1) % 11) as f32 * 0.02 - 0.1).collect();
+    let ww: Vec<f32> = (0..wn * wk).map(|i| ((i * 7 + 5) % 13) as f32 * 0.02 - 0.1).collect();
+    let mut wy = vec![0.0f32; wm * wn];
+    ctx.gemm("gemm_nt", wm, wn, wk, &wa, &ww, &mut wy, false, true)
+        .map_err(|e| format!("weight-cache gemm_nt 失败: {e}"))?;
+    crate::gpu::gemm::bump_param_generation();
+    ctx.gemm("gemm_nt", wm, wn, wk, &wa, &ww, &mut wy, false, true)
+        .map_err(|e| format!("weight-cache gemm_nt(step2) 失败: {e}"))?;
+    out.push_str("weight-cache gemm 完成\n");
     Ok(format!("{out}HIP GEMM kernel 编译并执行成功"))
 }
 
 /// Cached probe used by the transformer GPU path.
 pub(crate) fn probe_ok() -> bool {
-    match PROBE.get_or_init(|| gpu_check()) {
+    match PROBE.get_or_init(|| {
+        let mut g = match global().lock() {
+            Ok(g) => g,
+            Err(_) => return Err("HIP 全局锁失败".to_string()),
+        };
+        match g.as_mut() {
+            Some(c) => gpu_check_ctx(c),
+            None => Err("HIP context 未初始化".to_string()),
+        }
+    }) {
         Ok(_) => true,
         Err(e) => {
             eprintln!("HIP 自检失败: {e}");
@@ -765,6 +788,7 @@ pub(crate) fn probe_ok() -> bool {
 }
 
 pub(crate) fn linear_fwd(w: &[f32], x: &[f32], y: &mut [f32], n: usize, o: usize, i: usize) -> bool {
+    if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[hip] linear_fwd {n}x{o}x{i}"); }
     if !enabled() || !probe_ok() {
         return false;
     }
@@ -772,6 +796,7 @@ pub(crate) fn linear_fwd(w: &[f32], x: &[f32], y: &mut [f32], n: usize, o: usize
 }
 
 pub(crate) fn linear_bwd_x(w: &[f32], dy: &[f32], dx: &mut [f32], n: usize, o: usize, i: usize) -> bool {
+    if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[hip] linear_bwd_x {n}x{o}x{i}"); }
     if !enabled() || !probe_ok() {
         return false;
     }
@@ -779,6 +804,7 @@ pub(crate) fn linear_bwd_x(w: &[f32], dy: &[f32], dx: &mut [f32], n: usize, o: u
 }
 
 pub(crate) fn linear_bwd_w(gw: &mut [f32], dy: &[f32], x: &[f32], n: usize, o: usize, i: usize) -> bool {
+    if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[hip] linear_bwd_w {n}x{o}x{i}"); }
     if !enabled() || !probe_ok() {
         return false;
     }
