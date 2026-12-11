@@ -154,6 +154,8 @@ struct Ctx {
     rt: Runtime,
     module: Module,
     kernels: RefCell<HashMap<&'static str, Function>>,
+    wcache: RefCell<HashMap<(usize, usize), (u64, *mut c_void)>>,
+    wbytes: std::cell::Cell<usize>,
     name: String,
     arch: String,
 }
@@ -368,6 +370,8 @@ impl Ctx {
                     rt,
                     module,
                     kernels: RefCell::new(HashMap::new()),
+                    wcache: RefCell::new(HashMap::new()),
+                    wbytes: std::cell::Cell::new(0),
                     name,
                     arch,
                 });
@@ -395,6 +399,39 @@ impl Ctx {
         Ok(f)
     }
 
+    unsafe fn cached_weight(&self, w: &[f32]) -> Result<*mut c_void> {
+        let key = (w.as_ptr() as usize, w.len());
+        let gen = crate::gpu::gemm::param_generation();
+        if let Some(&(g, b)) = self.wcache.borrow().get(&key) {
+            if g == gen {
+                return Ok(b);
+            }
+        }
+        let bytes = w.len() * 4;
+        if self.wbytes.get() + bytes > 512 * 1024 * 1024 {
+            let mut m = self.wcache.borrow_mut();
+            for (_, (_, b)) in m.drain() {
+                let _ = (self.rt.free)(b);
+            }
+            self.wbytes.set(0);
+        }
+        let mut b: *mut c_void = std::ptr::null_mut();
+        if (self.rt.malloc)(&mut b, bytes.max(4)) != HIP_OK {
+            return Err(Error::msg("hipMalloc 权重失败"));
+        }
+        let e = (self.rt.memcpy)(b, w.as_ptr() as *const c_void, bytes, MEMCPY_H2D);
+        if e != HIP_OK {
+            let _ = (self.rt.free)(b);
+            return Err(Error::msg("hipMemcpy 权重失败"));
+        }
+        if let Some((_, old)) = self.wcache.borrow_mut().insert(key, (gen, b)) {
+            let _ = (self.rt.free)(old);
+        } else {
+            self.wbytes.set(self.wbytes.get() + bytes);
+        }
+        Ok(b)
+    }
+
     fn gemm(
         &self,
         kind: &'static str,
@@ -405,9 +442,10 @@ impl Ctx {
         b: &[f32],
         c: &mut [f32],
         add: bool,
+        weight_b: bool,
     ) -> Result<()> {
         crate::gpu::gemm::watchdog_begin("hip_gemm");
-        let r = self.gemm_inner(kind, m, n, k, a, b, c, add);
+        let r = self.gemm_inner(kind, m, n, k, a, b, c, add, weight_b);
         crate::gpu::gemm::watchdog_end();
         r
     }
@@ -422,6 +460,7 @@ impl Ctx {
         b: &[f32],
         c: &mut [f32],
         add: bool,
+        weight_b: bool,
     ) -> Result<()> {
         let f = self.kernel(kind)?;
         unsafe {
@@ -434,29 +473,51 @@ impl Ctx {
             if (self.rt.malloc)(&mut pa, bytes_a.max(4)) != HIP_OK {
                 return Err(Error::msg("hipMalloc A 失败"));
             }
-            if (self.rt.malloc)(&mut pb, bytes_b.max(4)) != HIP_OK {
+            let cached_b = if weight_b {
+                match self.cached_weight(b) {
+                    Ok(p) => {
+                        pb = p;
+                        true
+                    }
+                    Err(e) => {
+                        let _ = (self.rt.free)(pa);
+                        return Err(e);
+                    }
+                }
+            } else {
+                false
+            };
+            if !cached_b && (self.rt.malloc)(&mut pb, bytes_b.max(4)) != HIP_OK {
                 let _ = (self.rt.free)(pa);
                 return Err(Error::msg("hipMalloc B 失败"));
             }
             if (self.rt.malloc)(&mut pc, bytes_c.max(4)) != HIP_OK {
                 let _ = (self.rt.free)(pa);
-                let _ = (self.rt.free)(pb);
+                if !cached_b {
+                    let _ = (self.rt.free)(pb);
+                }
                 return Err(Error::msg("hipMalloc C 失败"));
             }
             let (pa_base, pb_base, pc_base) = (pa, pb, pc);
             let cleanup = move |rt: &Runtime| {
                 let _ = (rt.free)(pa_base);
-                let _ = (rt.free)(pb_base);
+                if !cached_b {
+                    let _ = (rt.free)(pb_base);
+                }
                 let _ = (rt.free)(pc_base);
             };
             if (self.rt.memcpy)(pa, a.as_ptr() as *const c_void, bytes_a, MEMCPY_H2D) != HIP_OK
-                || (self.rt.memcpy)(pb, b.as_ptr() as *const c_void, bytes_b, MEMCPY_H2D) != HIP_OK
+                || (!cached_b
+                    && (self.rt.memcpy)(pb, b.as_ptr() as *const c_void, bytes_b, MEMCPY_H2D)
+                        != HIP_OK)
                 || (add
                     && (self.rt.memcpy)(pc, c.as_ptr() as *const c_void, bytes_c, MEMCPY_H2D)
                         != HIP_OK)
             {
                 let _ = (self.rt.free)(pa);
-                let _ = (self.rt.free)(pb);
+                if !cached_b {
+                    let _ = (self.rt.free)(pb);
+                }
                 let _ = (self.rt.free)(pc);
                 return Err(Error::msg("hipMemcpy H2D 失败"));
             }
@@ -635,7 +696,7 @@ pub(crate) fn gpu_check() -> std::result::Result<String, String> {
         let a: Vec<f32> = (0..m * k).map(|i| ((i * 7 + 3) % 17) as f32 * 0.1 - 0.8).collect();
         let b: Vec<f32> = (0..n * k).map(|i| ((i * 5 + 1) % 13) as f32 * 0.1 - 0.6).collect();
         let mut c = vec![0.0f32; m * n];
-        ctx.gemm("gemm_nt", m, n, k, &a, &b, &mut c, false)
+        ctx.gemm("gemm_nt", m, n, k, &a, &b, &mut c, false, false)
             .map_err(|e| format!("gemm_nt {m}x{n}x{k} 失败: {e}"))?;
         let mut r = vec![0.0f32; m * n];
         cpu_gemm_nt(m, n, k, &a, &b, &mut r);
@@ -650,7 +711,7 @@ pub(crate) fn gpu_check() -> std::result::Result<String, String> {
     let a: Vec<f32> = (0..m * k).map(|i| ((i * 3 + 1) % 19) as f32 * 0.05 - 0.4).collect();
     let b: Vec<f32> = (0..k * n).map(|i| ((i * 11 + 5) % 17) as f32 * 0.05 - 0.3).collect();
     let mut c = vec![0.0f32; m * n];
-    ctx.gemm("gemm_nn", m, n, k, &a, &b, &mut c, false)
+    ctx.gemm("gemm_nn", m, n, k, &a, &b, &mut c, false, false)
         .map_err(|e| format!("gemm_nn 失败: {e}"))?;
     let mut r = vec![0.0f32; m * n];
     for row in 0..m {
@@ -671,7 +732,7 @@ pub(crate) fn gpu_check() -> std::result::Result<String, String> {
     let a: Vec<f32> = (0..k * m).map(|i| ((i * 13 + 7) % 23) as f32 * 0.05 - 0.5).collect();
     let b: Vec<f32> = (0..k * n).map(|i| ((i * 17 + 9) % 29) as f32 * 0.05 - 0.4).collect();
     let mut c = vec![0.0f32; m * n];
-    ctx.gemm("gemm_tn", m, n, k, &a, &b, &mut c, false)
+    ctx.gemm("gemm_tn", m, n, k, &a, &b, &mut c, false, false)
         .map_err(|e| format!("gemm_tn 失败: {e}"))?;
     let mut r = vec![0.0f32; m * n];
     for row in 0..m {
@@ -707,14 +768,14 @@ pub(crate) fn linear_fwd(w: &[f32], x: &[f32], y: &mut [f32], n: usize, o: usize
     if !enabled() || !probe_ok() {
         return false;
     }
-    with_ctx(|c| c.gemm("gemm_nt", n, o, i, x, w, y, false)).is_some_and(|r| r.is_ok())
+    with_ctx(|c| c.gemm("gemm_nt", n, o, i, x, w, y, false, true)).is_some_and(|r| r.is_ok())
 }
 
 pub(crate) fn linear_bwd_x(w: &[f32], dy: &[f32], dx: &mut [f32], n: usize, o: usize, i: usize) -> bool {
     if !enabled() || !probe_ok() {
         return false;
     }
-    with_ctx(|c| c.gemm("gemm_nn", n, i, o, dy, w, dx, false)).is_some_and(|r| r.is_ok())
+    with_ctx(|c| c.gemm("gemm_nn", n, i, o, dy, w, dx, false, true)).is_some_and(|r| r.is_ok())
 }
 
 pub(crate) fn linear_bwd_w(gw: &mut [f32], dy: &[f32], x: &[f32], n: usize, o: usize, i: usize) -> bool {
@@ -722,5 +783,5 @@ pub(crate) fn linear_bwd_w(gw: &mut [f32], dy: &[f32], x: &[f32], n: usize, o: u
         return false;
     }
     let add = !crate::transformer::fresh_grads();
-    with_ctx(|c| c.gemm("gemm_tn", o, i, n, dy, x, gw, add)).is_some_and(|r| r.is_ok())
+    with_ctx(|c| c.gemm("gemm_tn", o, i, n, dy, x, gw, add, false)).is_some_and(|r| r.is_ok())
 }
