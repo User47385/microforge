@@ -666,7 +666,8 @@ unsafe fn fwd_tile_raw(
 
 /// 2-D (row tile × output tile) forward GEMM for many-core machines.
 fn fwd_2d(w: &[f32], x: &[f32], y: &mut [f32], n: usize, o: usize, i: usize) -> bool {
-    if std::env::var("MFO_2D").map(|v| v == "0").unwrap_or(false) {
+    // Opt-in until validated on many-core hosts.
+    if std::env::var("MFO_2D").map(|v| v == "1").unwrap_or(false) == false {
         return false;
     }
     let total = crate::kernels::par_threads();

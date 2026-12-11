@@ -301,7 +301,7 @@ MFO_GPU_DEVICE=1 mforge --no-admin gpu-check
 
 - **CPU**：持久化线程池、线程本地 scratch、`zero_grads_fast`（首次写入赋值）、
   `outer_acc8`（8 行寄存器外积）、行分块/oi 分块 GEMM、融合 RMSNorm 反向、dot8/dot4、
-  AVX2/FMA + AVX-512（运行时自校验）；
+  AVX2/FMA（AVX-512 为 opt-in，默认关闭）；
 - **内存**：删除中间缓冲、logits/CE 原地写回、梯度首写、激活复用；
 - **GPU**：OpenCL 64×64 tile + 每线程 4×4 寄存器累加、多 GEMM 批量入队（共享激活只传一次）、
   权重显存常驻缓存（按 optimizer step 失效）、GPU/CPU 自动切分；
@@ -351,12 +351,13 @@ MFO_GPU_DEVICE=1 mforge --no-admin gpu-check
 | `MFO_GPU_SPLIT=<0..1>` | GPU 行占比（默认自动测量） |
 | `MFO_GPU_MULTI=0` | 关闭多 GEMM 批量入队 |
 | `MFO_GPU_ATTN=1/0` | GPU attention 开关（默认关） |
-| `MFO_AVX512=0` | 关闭 AVX-512（默认启用，带自校验） |
-| `MFO_2D=0` | 关闭前向 GEMM 2D（行×输出列）多核切分 |
+| `MFO_AVX512=1` | 启用 AVX-512（默认关闭；自校验通过才生效） |
+| `MFO_2D=1` | 启用前向 GEMM 2D（行×输出列）多核切分（默认关闭） |
 | `MFO_PAR=<n>` | 强制并行块数（调试/复现用；不同 n 会改变归约顺序） |
 | `MFO_GPU_FORCE=1` | 在老 GCN 上强制启用 GPU Transformer（默认自动回 CPU） |
 | `MFO_GPU_SKIP_ATTN_CHECK=1` | `gpu-check` 跳过 attention 自检（驱动卡住时定位用） |
 | `MFO_GPU_TRACE=1` | 逐 GPU 算子打印 start（卡死时定位最后一个算子） |
+| `MFO_GPU_TIMEOUT=<s>` | GPU 单算子看门狗超时（默认 60s，超时打印算子并退出码 124） |
 | `MFO_NO_POOL=1` | 回退到旧线程调度（A/B 调试） |
 | `MFO_NO_PRIORITY=1` | 跳过提权/亲和设置（便于多核扩展性测试） |
 | `--no-admin`（命令行参数） | 跳过管理员/提权要求 |
@@ -468,6 +469,9 @@ microforge/
   其 Transformer 训练需要设备侧 OpenCL 可用，否则回退 CPU；
 - 老 GCN（如 Radeon R7/R9 一代）上驱动长时间运行不稳定：程序会**自动检测并回退 CPU**
   （如需强制启用 GPU：`MFO_GPU_FORCE=1`）；GPU attention 也建议保持关闭；
+- **GPU 看门狗**：每个 GPU 算子都有超时保护（默认 60s），驱动卡死时会打印最后一个算子并
+  以退出码 124 退出，不会无限挂起；启动时的 `gpu-check` 还会用训练形状跑一遍 GEMM。
+- 新 GPU/新 CPU 特性默认保守：`MFO_GPU_MULTI`、`MFO_2D`、`MFO_AVX512` 建议逐项开启验证；
 - f16/AMP kernel 已实现并参与自检，但尚未默认接入训练（精度策略仍在验证）；
 - 分布式训练目前是数据并行的最小实现，不支持张量并行 / 流水并行；
 - 未提供预训练权重；本仓库聚焦“训练器”本身；

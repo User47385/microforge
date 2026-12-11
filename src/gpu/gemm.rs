@@ -12,7 +12,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use super::dl::LibHandle;
@@ -1244,8 +1244,10 @@ pub(crate) fn linear_fwd_multi(
     if !enabled() || broken() || ws.is_empty() || ws.len() != ys.len() || !min_work(n, o, i) {
         return false;
     }
+    gpu_op_begin("linear_fwd_multi");
     let ok = with_ctx(|ctx| unsafe { ctx.multi_gemm_nt(ws, x, ys, n, o, i) })
         .is_some_and(|r| r.is_ok());
+    gpu_op_end();
     if !ok {
         mark_broken("linear_fwd_multi");
         return false;
@@ -1271,8 +1273,10 @@ pub(crate) fn linear_bwd_w_multi(
         return false;
     }
     let add = !crate::transformer::fresh_grads();
+    gpu_op_begin("linear_bwd_w_multi");
     let ok = with_ctx(|ctx| unsafe { ctx.multi_gemm_tn(dys, gws, x, o, i, n, add) })
         .is_some_and(|r| r.is_ok());
+    gpu_op_end();
     if !ok {
         mark_broken("linear_bwd_w_multi");
         return false;
@@ -1292,8 +1296,10 @@ pub(crate) fn linear_fwd(
     if !enabled() || broken() || !min_work(n, o, i) {
         return false;
     }
+    gpu_op_begin("linear_fwd");
     let ok = with_ctx(|ctx| unsafe { ctx.gemm_nt(n, o, i, x, w, y, false) })
         .is_some_and(|r| r.is_ok());
+    gpu_op_end();
     if !ok {
         mark_broken("linear_fwd");
         return false;
@@ -1317,8 +1323,10 @@ pub(crate) fn linear_bwd_x(
     if !bwd_gpu_enabled() || !enabled() || broken() || !min_work(n, o, i) {
         return false;
     }
+    gpu_op_begin("linear_bwd_x");
     let ok = with_ctx(|ctx| unsafe { ctx.gemm_nn(n, i, o, dy, w, dx, false) })
         .is_some_and(|r| r.is_ok());
+    gpu_op_end();
     if !ok {
         mark_broken("linear_bwd_x");
         return false;
@@ -1342,8 +1350,10 @@ pub(crate) fn linear_bwd_w(
     if !bwd_gpu_enabled() || !enabled() || broken() || !min_work(n, o, i) {
         return false;
     }
+    gpu_op_begin("linear_bwd_w");
     let ok = with_ctx(|ctx| unsafe { ctx.gemm_tn(o, i, n, dy, x, gw, !crate::transformer::fresh_grads()) })
         .is_some_and(|r| r.is_ok());
+    gpu_op_end();
     if !ok {
         mark_broken("linear_bwd_w");
         return false;
@@ -1362,6 +1372,62 @@ static AUTO_BWD_CPU: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn set_auto_bwd_cpu(v: bool) {
     AUTO_BWD_CPU.store(v, Ordering::Relaxed);
+}
+
+static GPU_OP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static GPU_OP_START_MS: AtomicU64 = AtomicU64::new(0);
+static GPU_OP_NAME: Mutex<String> = Mutex::new(String::new());
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Mark the start of one GPU operation.  If it does not return within
+/// `MFO_GPU_TIMEOUT` seconds (default 60), the watchdog kills the process with
+/// exit code 124 instead of hanging forever.
+fn gpu_op_begin(name: &str) {
+    if let Ok(mut g) = GPU_OP_NAME.lock() {
+        g.clear();
+        g.push_str(name);
+    }
+    GPU_OP_START_MS.store(now_ms(), Ordering::Relaxed);
+    GPU_OP_ACTIVE.store(true, Ordering::Relaxed);
+}
+
+fn gpu_op_end() {
+    GPU_OP_ACTIVE.store(false, Ordering::Relaxed);
+}
+
+fn start_gpu_watchdog() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("mf-gpu-watchdog".into())
+            .spawn(|| loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                if !GPU_OP_ACTIVE.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let timeout = std::env::var("MFO_GPU_TIMEOUT")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(60);
+                let start = GPU_OP_START_MS.load(Ordering::Relaxed);
+                if start > 0 && now_ms().saturating_sub(start) > timeout * 1000 {
+                    let name = GPU_OP_NAME
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+                    eprintln!(
+                        "\n[GPU 卡死] 算子 `{name}` 超过 {timeout}s 未返回，已强制退出。\n                         建议：MFO_GPU_MULTI=0 / MFO_GPU_ATTN=0 / 减小 batch 或 seq；\n                         已保存的 checkpoint 可 --resume 续训。"
+                    );
+                    std::process::exit(124);
+                }
+            });
+    });
 }
 
 fn bwd_gpu_enabled() -> bool {
@@ -1420,10 +1486,12 @@ pub(crate) fn attention_fwd(
     if !enabled() || broken() || cap > MAXCAP || b == 0 || t == 0 {
         return false;
     }
+    gpu_op_begin("attention_fwd");
     let ok = with_ctx(|ctx| unsafe {
         ctx.attention_fwd_impl(q, k, v, out, b, t, cap, d, nh, hd, scale)
     })
     .is_some_and(|r| r.is_ok());
+    gpu_op_end();
     if !ok {
         mark_broken("attention_fwd");
         return false;
@@ -1460,10 +1528,12 @@ pub(crate) fn attention_bwd(
     if !enabled() || broken() || cap > MAXCAP || b == 0 || t == 0 {
         return false;
     }
+    gpu_op_begin("attention_bwd");
     let ok = with_ctx(|ctx| unsafe {
         ctx.attention_bwd_impl(q, dctx, k, v, dq, dk, dv, b, t, cap, d, nh, hd, scale)
     })
     .is_some_and(|r| r.is_ok());
+    gpu_op_end();
     if !ok {
         mark_broken("attention_bwd");
         return false;
@@ -1598,6 +1668,7 @@ fn attn_ref_bwd(
 }
 
 fn run_checks(ctx: &ClCtx) -> Result<String, String> {
+    start_gpu_watchdog();
     let mut out = String::new();
     out.push_str(&format!("设备: {} {}\n", ctx.vendor, ctx.name));
     eprintln!("[gpu-check] 设备: {} {}", ctx.vendor, ctx.name);
@@ -1714,6 +1785,39 @@ fn run_checks(ctx: &ClCtx) -> Result<String, String> {
     }
 
     // Fused attention (forward + backward) against the CPU reference.
+    // Training-shaped GEMM checks: catch shape/driver hangs before a real run.
+    if std::env::var_os("MFO_GPU_SKIP_BIG_CHECK").is_none() {
+        let (b_n, b_o, b_i) = (512usize, 320usize, 128usize);
+        let bw: Vec<f32> = (0..b_o * b_i).map(|k| ((k * 7 + 1) % 23) as f32 * 0.01).collect();
+        let bx: Vec<f32> = (0..b_n * b_i).map(|k| ((k * 5 + 2) % 19) as f32 * 0.01).collect();
+        let mut by = vec![0.0f32; b_n * b_o];
+        gpu_op_begin("selfcheck gemm_nt training-shape");
+        unsafe { ctx.gemm_nt(b_n, b_o, b_i, &bx, &bw, &mut by, false)? };
+        gpu_op_end();
+        eprintln!("[gpu-check] 训练形状 gemm_nt 完成");
+        let bdy: Vec<f32> = (0..b_n * b_o).map(|k| ((k * 3 + 1) % 17) as f32 * 0.01).collect();
+        let mut bgw = vec![0.0f32; b_o * b_i];
+        gpu_op_begin("selfcheck gemm_tn training-shape");
+        unsafe { ctx.gemm_tn(b_o, b_i, b_n, &bdy, &bx, &mut bgw, false)? };
+        gpu_op_end();
+        eprintln!("[gpu-check] 训练形状 gemm_tn 完成");
+        let mut bmw1 = vec![0.0f32; b_n * b_o];
+        let mut bmw2 = vec![0.0f32; b_n * b_o];
+        gpu_op_begin("selfcheck multi_gemm_nt training-shape");
+        unsafe {
+            ctx.multi_gemm_nt(
+                &[&bw, &bw],
+                &bx,
+                &mut [&mut bmw1, &mut bmw2],
+                b_n,
+                b_o,
+                b_i,
+            )?
+        };
+        gpu_op_end();
+        eprintln!("[gpu-check] 训练形状 multi_gemm_nt 完成");
+    }
+
     if std::env::var_os("MFO_GPU_SKIP_ATTN_CHECK").is_none() {
         eprintln!("[gpu-check] attention 自检开始（卡住可 MFO_GPU_SKIP_ATTN_CHECK=1 跳过）");
         let (ab, at, acap, ad, anh, ahd) = (2usize, 5usize, 8usize, 8usize, 2usize, 4usize);

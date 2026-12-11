@@ -2320,9 +2320,10 @@ mod avx512simd {
     pub fn have() -> bool {
         static HAVE: OnceLock<bool> = OnceLock::new();
         *HAVE.get_or_init(|| {
-            // Enabled by default; the runtime self-check below falls back to
-            // AVX2 if anything is off.  MFO_AVX512=0 forces AVX2.
-            if std::env::var("MFO_AVX512").map(|v| v == "0").unwrap_or(false) {
+            // Opt-in until it has been validated on the target CPU: EPYC
+            // hosts crashed inside the AVX-512 path during early tests.
+            // Enable with MFO_AVX512=1 (runtime self-check still applies).
+            if std::env::var("MFO_AVX512").map(|v| v == "1").unwrap_or(false) == false {
                 return false;
             }
             if !(std::arch::is_x86_feature_detected!("avx512f")
