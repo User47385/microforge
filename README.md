@@ -271,7 +271,7 @@ MFO_GPU_DEVICE=1 mforge --no-admin gpu-check
 | `MFO_GPU_ONLY=1` | 纯 GPU 模式：禁用 CPU 回退，GPU 出错即退出 |
 | `MFO_GPU_DEVICE=<n>` | OpenCL 设备序号（多卡） |
 | `MFO_GPU_SPLIT=<0..1>` | GPU 负责的行比例；未设置时启动自动测量 |
-| `MFO_GPU_MULTI=0` | 关闭多 GEMM 批量入队 |
+| `MFO_GPU_MULTI=1` | 启用多 GEMM 批量入队（默认关闭，需按卡验证） |
 | `MFO_GPU_ATTN=1/0` | 开启/关闭 GPU attention（默认关） |
 
 ---
@@ -349,7 +349,7 @@ MFO_GPU_DEVICE=1 mforge --no-admin gpu-check
 | `MFO_GPU_ONLY=1` | 纯 GPU 模式（严格，不回退） |
 | `MFO_GPU_DEVICE=<n>` | OpenCL 设备序号 |
 | `MFO_GPU_SPLIT=<0..1>` | GPU 行占比（默认自动测量） |
-| `MFO_GPU_MULTI=0` | 关闭多 GEMM 批量入队 |
+| `MFO_GPU_MULTI=1` | 启用多 GEMM 批量入队（默认关闭，需按卡验证） |
 | `MFO_GPU_ATTN=1/0` | GPU attention 开关（默认关） |
 | `MFO_AVX512=1` | 启用 AVX-512（默认关闭；自校验通过才生效） |
 | `MFO_2D=1` | 启用前向 GEMM 2D（行×输出列）多核切分（默认关闭） |
@@ -471,6 +471,8 @@ microforge/
   （如需强制启用 GPU：`MFO_GPU_FORCE=1`）；GPU attention 也建议保持关闭；
 - **GPU 看门狗**：每个 GPU 算子都有超时保护（默认 60s），驱动卡死时会打印最后一个算子并
   以退出码 124 退出，不会无限挂起；启动时的 `gpu-check` 还会用训练形状跑一遍 GEMM。
+- **attention 自检默认跳过**（`attention_bwd` 在部分驱动/`gfx1100` 上会卡死）；
+  需要 GPU attention 时显式 `MFO_GPU_ATTN=1`，自检与训练才会启用。
 - 新 GPU/新 CPU 特性默认保守：`MFO_GPU_MULTI`、`MFO_2D`、`MFO_AVX512` 建议逐项开启验证；
 - f16/AMP kernel 已实现并参与自检，但尚未默认接入训练（精度策略仍在验证）；
 - 分布式训练目前是数据并行的最小实现，不支持张量并行 / 流水并行；

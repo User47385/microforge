@@ -528,9 +528,10 @@ fn row8(x: &[f32], base: usize, i: usize) -> [&[f32]; 8] {
 /// Multi-GEMM batching is opt-in until its end-to-end numerics are validated.
 #[cfg(feature = "gpu")]
 fn gpu_multi_enabled() -> bool {
+    // Opt-in: real-shape multi-GEMM is not yet validated on every driver.
     std::env::var("MFO_GPU_MULTI")
-        .map(|v| v != "0")
-        .unwrap_or(true)
+        .map(|v| v == "1")
+        .unwrap_or(false)
 }
 
 /// Fraction of rows handed to the GPU when CPU and GPU run concurrently.

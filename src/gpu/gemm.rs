@@ -1818,8 +1818,13 @@ fn run_checks(ctx: &ClCtx) -> Result<String, String> {
         eprintln!("[gpu-check] 训练形状 multi_gemm_nt 完成");
     }
 
-    if std::env::var_os("MFO_GPU_SKIP_ATTN_CHECK").is_none() {
-        eprintln!("[gpu-check] attention 自检开始（卡住可 MFO_GPU_SKIP_ATTN_CHECK=1 跳过）");
+    // Attention kernels are only tested when the user actually asks for GPU
+    // attention: `attention_bwd` hangs some drivers (observed on gfx1100 via
+    // Rusticl), and a startup hang would block GEMM-only training.
+    let check_attn = std::env::var("MFO_GPU_ATTN").map(|v| v == "1").unwrap_or(false)
+        || std::env::var("MFO_GPU_CHECK_ATTN").map(|v| v == "1").unwrap_or(false);
+    if check_attn {
+        eprintln!("[gpu-check] attention 自检开始（MFO_GPU_ATTN=1）");
         let (ab, at, acap, ad, anh, ahd) = (2usize, 5usize, 8usize, 8usize, 2usize, 4usize);
         let total = ab * at * ad;
         let q: Vec<f32> = (0..total).map(|i| ((i * 11 + 3) % 19) as f32 * 0.07 - 0.5).collect();
@@ -1832,11 +1837,13 @@ fn run_checks(ctx: &ClCtx) -> Result<String, String> {
         let scale = 1.0f32 / (ahd as f32).sqrt();
         let ref_ctx = attn_ref_fwd(&q, &kk, &vv, ab, at, acap, ad, anh, ahd, scale);
         let mut gpu_ctx = vec![0.0f32; total];
+        gpu_op_begin("selfcheck attention_fwd");
         unsafe {
             ctx.attention_fwd_impl(
                 &q, &kk, &vv, &mut gpu_ctx, ab, at, acap, ad, anh, ahd, scale,
             )?
         };
+        gpu_op_end();
         let e_attn = max_diff(&gpu_ctx, &ref_ctx);
         out.push_str(&format!("attention_fwd 最大误差 {:.3e}\n", e_attn));
         if e_attn > 1e-2 {
@@ -1848,11 +1855,13 @@ fn run_checks(ctx: &ClCtx) -> Result<String, String> {
         let mut gdq = vec![0.0f32; total];
         let mut gdk = vec![0.0f32; ab * acap * ad];
         let mut gdv = vec![0.0f32; ab * acap * ad];
+        gpu_op_begin("selfcheck attention_bwd");
         unsafe {
             ctx.attention_bwd_impl(
                 &q, &dctx, &kk, &vv, &mut gdq, &mut gdk, &mut gdv, ab, at, acap, ad, anh, ahd, scale,
             )?
         };
+        gpu_op_end();
         let e_dq = max_diff(&gdq, &rdq);
         let e_dk = max_diff(&gdk, &rdk);
         let e_dv = max_diff(&gdv, &rdv);
