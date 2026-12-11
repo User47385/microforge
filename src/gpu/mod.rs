@@ -21,6 +21,7 @@ mod dl;
 mod driver;
 mod ascend;
 pub(crate) mod gemm;
+pub(crate) mod hip;
 mod opencl;
 
 use std::ffi::c_void;

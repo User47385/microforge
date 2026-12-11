@@ -1293,6 +1293,9 @@ pub(crate) fn linear_fwd(
     i: usize,
 ) -> bool {
     if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[gpu] linear_fwd start"); }
+    if crate::gpu::hip::linear_fwd(w, x, y, n, o, i) {
+        return true;
+    }
     if !enabled() || broken() || !min_work(n, o, i) {
         return false;
     }
@@ -1320,6 +1323,9 @@ pub(crate) fn linear_bwd_x(
     i: usize,
 ) -> bool {
     if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[gpu] linear_bwd_x start"); }
+    if crate::gpu::hip::linear_bwd_x(w, dy, dx, n, o, i) {
+        return true;
+    }
     if !bwd_gpu_enabled() || !enabled() || broken() || !min_work(n, o, i) {
         return false;
     }
@@ -1347,6 +1353,9 @@ pub(crate) fn linear_bwd_w(
     i: usize,
 ) -> bool {
     if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[gpu] linear_bwd_w start"); }
+    if crate::gpu::hip::linear_bwd_w(gw, dy, x, n, o, i) {
+        return true;
+    }
     if !bwd_gpu_enabled() || !enabled() || broken() || !min_work(n, o, i) {
         return false;
     }
@@ -1428,6 +1437,17 @@ fn start_gpu_watchdog() {
                 }
             });
     });
+}
+
+/// Shared watchdog hooks for the HIP backend.
+pub(crate) fn watchdog_start() {
+    start_gpu_watchdog();
+}
+pub(crate) fn watchdog_begin(name: &str) {
+    gpu_op_begin(name);
+}
+pub(crate) fn watchdog_end() {
+    gpu_op_end();
 }
 
 fn bwd_gpu_enabled() -> bool {

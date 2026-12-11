@@ -189,6 +189,7 @@ pub fn dispatch(cmd: &str, args: &[String]) -> Result<()> {
         "dedup" => crate::llm_cli::dedup(args),
         "lm-train" => cmd_lm_train(args),
         "gpu-check" => gpu_check(args),
+        "hip-check" | "rocm-check" => hip_check(args),
         "chat" => cmd_chat(args),
         "gguf" => cmd_gguf(args),
         "lm-generate" => cmd_lm_generate(args),
@@ -366,6 +367,12 @@ fn cmd_worker(args: &[String]) -> Result<()> {
     worker_run(&opts)
 }
 
+fn hip_check(_args: &[String]) -> Result<()> {
+    let report = crate::gpu::hip::gpu_check().map_err(crate::error::Error::msg)?;
+    println!("{report}");
+    Ok(())
+}
+
 fn gpu_check(_args: &[String]) -> Result<()> {
     #[cfg(feature = "gpu")]
     {
@@ -399,7 +406,7 @@ pub(crate) fn setup_gpu_only() -> Result<()> {
     }
     if !crate::gpu::gemm::enabled() {
         return Err(crate::error::Error::msg(
-            "纯 GPU 模式需要可用的 OpenCL GPU：请先运行 `gpu-check` 确认自检通过；\n             若在多 GPU 机器上，可用 MFO_GPU_DEVICE=<序号> 选择设备。",
+            "纯 GPU 模式需要可用的 GPU：OpenCL 先跑 `gpu-check`，HIP/ROCm 先跑 `hip-check`（并设 MFO_GPU_BACKEND=hip）；多卡用 MFO_GPU_DEVICE=<序号>。",
         ));
     }
     eprintln!(
@@ -526,6 +533,7 @@ pub fn print_help() {
   inspect   --data data.bin
   info      [--device cpu|gpu|gpu:N|cuda:N|musa:N|ascend:N|opencl:N|auto]   # 查看构建与设备可用性
   gpu-check                                                                # OpenCL GEMM/融合 kernel 自检（真机验证）
+  hip-check                                                                # AMD HIP/ROCm GEMM 自检（MFO_GPU_BACKEND=hip 时使用）
   --opt：优化2.0 = CPU 优化 + 自动 GPU（GEMM offload；真机 AMD 验证通过）。
     GPU attention 默认关（老驱动可能 GPU reset），可用 MFO_GPU_ATTN=1 开启。
     也可显式 --gpu-transformer；自检失败/错误自动回退 CPU。

@@ -351,6 +351,9 @@ MFO_GPU_DEVICE=1 mforge --no-admin gpu-check
 | `MFO_GPU_SPLIT=<0..1>` | GPU 行占比（默认自动测量） |
 | `MFO_GPU_MULTI=1` | 启用多 GEMM 批量入队（默认关闭，需按卡验证） |
 | `MFO_GPU_ATTN=1/0` | GPU attention 开关（默认关） |
+| `MFO_GPU_BACKEND=hip` | 使用 AMD HIP/ROCm 后端（默认 OpenCL；`hip-check` 可独立自检） |
+| `MFO_HIP_LIB` / `MFO_HIPRTC_LIB` / `MFO_HIP_INCLUDE` | 手动指定 ROCm 库/头文件路径 |
+| `MFO_HIP_ARCH=gfx1100` | 覆盖自动检测的 gfx 架构 |
 | `MFO_AVX512=1` | 启用 AVX-512（默认关闭；自校验通过才生效） |
 | `MFO_2D=1` | 启用前向 GEMM 2D（行×输出列）多核切分（默认关闭） |
 | `MFO_PAR=<n>` | 强制并行块数（调试/复现用；不同 n 会改变归约顺序） |

@@ -1,0 +1,726 @@
+//! AMD HIP backend: runtime-compiled GEMM kernels via hipRTC, hand-written FFI.
+//!
+//! No third-party crates and no `hipcc` at build time: `libamdhip64.so` and
+//! `libhiprtc.so` are loaded with `dlopen`, the kernel source is compiled for
+//! the detected `gfx` architecture on first use, and dispatched through the HIP
+//! module API.  OpenCL remains available as a fallback.
+
+#![allow(non_snake_case)]
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::sync::{Mutex, OnceLock};
+
+use super::dl::LibHandle;
+use crate::error::{Error, Result};
+
+type HipError = i32;
+type RtcResult = i32;
+const HIP_OK: HipError = 0;
+const RTC_OK: RtcResult = 0;
+const MEMCPY_H2D: i32 = 1;
+const MEMCPY_D2H: i32 = 2;
+type Module = *mut c_void;
+type Function = *mut c_void;
+type RtcProgram = *mut c_void;
+
+type FnInit = unsafe extern "C" fn(u32) -> HipError;
+type FnCount = unsafe extern "C" fn(*mut i32) -> HipError;
+type FnSet = unsafe extern "C" fn(i32) -> HipError;
+type FnMalloc = unsafe extern "C" fn(*mut *mut c_void, usize) -> HipError;
+type FnFree = unsafe extern "C" fn(*mut c_void) -> HipError;
+type FnMemcpy = unsafe extern "C" fn(*mut c_void, *const c_void, usize, i32) -> HipError;
+type FnSync = unsafe extern "C" fn() -> HipError;
+type FnProps = unsafe extern "C" fn(*mut c_void, i32) -> HipError;
+type FnErrName = unsafe extern "C" fn(HipError) -> *const c_char;
+type FnModLoad = unsafe extern "C" fn(*mut Module, *const c_void) -> HipError;
+type FnModFunc = unsafe extern "C" fn(*mut Function, Module, *const c_char) -> HipError;
+type FnLaunch = unsafe extern "C" fn(
+    Function,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    *mut c_void,
+    *mut *mut c_void,
+    *mut *mut c_void,
+) -> HipError;
+type FnCreate = unsafe extern "C" fn(
+    *mut RtcProgram,
+    *const c_char,
+    *const c_char,
+    i32,
+    *const *const c_char,
+    *const *const c_char,
+) -> RtcResult;
+type FnCompile = unsafe extern "C" fn(RtcProgram, i32, *const *const c_char) -> RtcResult;
+type FnSize = unsafe extern "C" fn(RtcProgram, *mut usize) -> RtcResult;
+type FnText = unsafe extern "C" fn(RtcProgram, *mut c_char) -> RtcResult;
+type FnDestroy = unsafe extern "C" fn(*mut RtcProgram) -> RtcResult;
+
+struct Runtime {
+    init: FnInit,
+    count: FnCount,
+    set_device: FnSet,
+    malloc: FnMalloc,
+    free: FnFree,
+    memcpy: FnMemcpy,
+    sync: FnSync,
+    props: FnProps,
+    err_name: FnErrName,
+    mod_load: FnModLoad,
+    mod_func: FnModFunc,
+    launch: FnLaunch,
+}
+
+struct Rtc {
+    create: FnCreate,
+    compile: FnCompile,
+    log_size: FnSize,
+    log: FnText,
+    code_size: FnSize,
+    code: FnText,
+    destroy: FnDestroy,
+}
+
+const SRC: &str = r#"#include <hip/hip_runtime.h>
+#define TS 16
+#define BM 64
+#define BN 64
+extern "C" __global__ void __launch_bounds__(256)
+gemm_nt(int M,int N,int K,const float* __restrict__ A,const float* __restrict__ B,float* __restrict__ C,int add){
+  __shared__ float As[BM][TS]; __shared__ float Bs[BN][TS];
+  int tx=threadIdx.x, ty=threadIdx.y, tid=ty*TS+tx;
+  int row0=blockIdx.y*BM, col0=blockIdx.x*BN;
+  float acc[4][4]={{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0}};
+  for(int k0=0;k0<K;k0+=TS){
+    for(int l=0;l<4;l++){int idx=l*256+tid;int r=idx/TS,t=idx%TS;int gk=k0+t,gr=row0+r,gc=col0+r;
+      As[r][t]=(gr<M&&gk<K)?A[gr*K+gk]:0.f; Bs[r][t]=(gc<N&&gk<K)?B[gc*K+gk]:0.f;}
+    __syncthreads();
+    for(int t=0;t<TS;t++)for(int i=0;i<4;i++){float av=As[ty+i*TS][t];
+      for(int j=0;j<4;j++)acc[i][j]+=av*Bs[tx+j*TS][t];}
+    __syncthreads();
+  }
+  for(int i=0;i<4;i++){int gr=row0+ty+i*TS;for(int j=0;j<4;j++){int gc=col0+tx+j*TS;
+    if(gr<M&&gc<N){if(add)C[gr*N+gc]+=acc[i][j];else C[gr*N+gc]=acc[i][j];}}}
+}
+extern "C" __global__ void __launch_bounds__(256)
+gemm_nn(int M,int N,int K,const float* __restrict__ A,const float* __restrict__ B,float* __restrict__ C,int add){
+  __shared__ float As[BM][TS]; __shared__ float Bs[TS][BN];
+  int tx=threadIdx.x, ty=threadIdx.y, tid=ty*TS+tx;
+  int row0=blockIdx.y*BM, col0=blockIdx.x*BN;
+  float acc[4][4]={{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0}};
+  for(int k0=0;k0<K;k0+=TS){
+    for(int l=0;l<4;l++){int idx=l*256+tid;int r=idx/TS,t=idx%TS;int gk=k0+t,gr=row0+r;
+      As[r][t]=(gr<M&&gk<K)?A[gr*K+gk]:0.f;}
+    for(int l=0;l<4;l++){int idx=l*256+tid;int t=idx/BN,c=idx%BN;int gk=k0+t,gc=col0+c;
+      Bs[t][c]=(gk<K&&gc<N)?B[gk*N+gc]:0.f;}
+    __syncthreads();
+    for(int t=0;t<TS;t++)for(int i=0;i<4;i++){float av=As[ty+i*TS][t];
+      for(int j=0;j<4;j++)acc[i][j]+=av*Bs[t][tx+j*TS];}
+    __syncthreads();
+  }
+  for(int i=0;i<4;i++){int gr=row0+ty+i*TS;for(int j=0;j<4;j++){int gc=col0+tx+j*TS;
+    if(gr<M&&gc<N){if(add)C[gr*N+gc]+=acc[i][j];else C[gr*N+gc]=acc[i][j];}}}
+}
+extern "C" __global__ void __launch_bounds__(256)
+gemm_tn(int M,int N,int K,const float* __restrict__ A,const float* __restrict__ B,float* __restrict__ C,int add){
+  __shared__ float As[BM][TS]; __shared__ float Bs[TS][BN];
+  int tx=threadIdx.x, ty=threadIdx.y, tid=ty*TS+tx;
+  int row0=blockIdx.y*BM, col0=blockIdx.x*BN;
+  float acc[4][4]={{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0}};
+  for(int k0=0;k0<K;k0+=TS){
+    for(int l=0;l<4;l++){int idx=l*256+tid;int r=idx/TS,t=idx%TS;int gk=k0+t,gr=row0+r;
+      As[r][t]=(gr<M&&gk<K)?A[gk*M+gr]:0.f;}
+    for(int l=0;l<4;l++){int idx=l*256+tid;int t=idx/BN,c=idx%BN;int gk=k0+t,gc=col0+c;
+      Bs[t][c]=(gk<K&&gc<N)?B[gk*N+gc]:0.f;}
+    __syncthreads();
+    for(int t=0;t<TS;t++)for(int i=0;i<4;i++){float av=As[ty+i*TS][t];
+      for(int j=0;j<4;j++)acc[i][j]+=av*Bs[t][tx+j*TS];}
+    __syncthreads();
+  }
+  for(int i=0;i<4;i++){int gr=row0+ty+i*TS;for(int j=0;j<4;j++){int gc=col0+tx+j*TS;
+    if(gr<M&&gc<N){if(add)C[gr*N+gc]+=acc[i][j];else C[gr*N+gc]=acc[i][j];}}}
+}
+"#;
+
+struct Ctx {
+    _lib: LibHandle,
+    _rtc_lib: LibHandle,
+    rt: Runtime,
+    module: Module,
+    kernels: RefCell<HashMap<&'static str, Function>>,
+    name: String,
+    arch: String,
+}
+
+unsafe impl Send for Ctx {}
+unsafe impl Sync for Ctx {}
+
+fn gpu_ordinal() -> usize {
+    std::env::var("MFO_GPU_DEVICE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
+fn err(rt: &Runtime, e: HipError) -> String {
+    unsafe {
+        let p = (rt.err_name)(e);
+        if p.is_null() {
+            format!("HIP error {e}")
+        } else {
+            CStr::from_ptr(p).to_string_lossy().into_owned()
+        }
+    }
+}
+
+fn lib_candidates() -> Vec<String> {
+    let mut v = Vec::new();
+    if let Ok(p) = std::env::var("MFO_HIP_LIB") {
+        v.push(p);
+    }
+    if let Ok(dir) = std::env::var("MFO_HIP_LIB_DIR") {
+        v.push(format!("{dir}/libamdhip64.so.7"));
+        v.push(format!("{dir}/libamdhip64.so"));
+    }
+    if let Ok(dir) = std::env::var("MFO_LIB_DIR") {
+        v.push(format!("{dir}/rocm/libamdhip64.so.7"));
+        v.push(format!("{dir}/rocm/libamdhip64.so"));
+    }
+    for root in ["/opt/rocm", "/opt/rocm-7.2.4"] {
+        v.push(format!("{root}/lib/libamdhip64.so.7"));
+        v.push(format!("{root}/lib/libamdhip64.so"));
+    }
+    for name in [
+        "libamdhip64.so.7",
+        "libamdhip64.so",
+        "libamdhip64.so.5",
+        "/lib/x86_64-linux-gnu/libamdhip64.so.5",
+    ] {
+        v.push(name.into());
+    }
+    v
+}
+
+fn rtc_candidates() -> Vec<String> {
+    let mut v = Vec::new();
+    if let Ok(p) = std::env::var("MFO_HIPRTC_LIB") {
+        v.push(p);
+    }
+    if let Ok(dir) = std::env::var("MFO_HIP_LIB_DIR") {
+        v.push(format!("{dir}/libhiprtc.so.7"));
+        v.push(format!("{dir}/libhiprtc.so"));
+    }
+    if let Ok(dir) = std::env::var("MFO_LIB_DIR") {
+        v.push(format!("{dir}/rocm/libhiprtc.so.7"));
+        v.push(format!("{dir}/rocm/libhiprtc.so"));
+    }
+    for root in ["/opt/rocm", "/opt/rocm-7.2.4"] {
+        v.push(format!("{root}/lib/libhiprtc.so.7"));
+        v.push(format!("{root}/lib/libhiprtc.so"));
+    }
+    for name in ["libhiprtc.so.7", "libhiprtc.so"] {
+        v.push(name.into());
+    }
+    v
+}
+
+fn rocm_include() -> Option<String> {
+    let mut roots: Vec<String> = Vec::new();
+    if let Ok(p) = std::env::var("MFO_HIP_INCLUDE") {
+        roots.push(p);
+    }
+    if let Ok(p) = std::env::var("ROCM_PATH") {
+        roots.push(format!("{p}/include"));
+    }
+    roots.push("/opt/rocm/include".into());
+    roots.push("/opt/rocm-7.2.4/include".into());
+    roots
+        .into_iter()
+        .find(|p| std::path::Path::new(p).join("hip/hip_runtime.h").exists())
+}
+
+impl Ctx {
+    fn open() -> std::result::Result<Self, String> {
+        let mut last = String::from("未找到 libamdhip64（可设 MFO_HIP_LIB）");
+        let rtc_path = rtc_candidates()
+            .into_iter()
+            .find(|p| LibHandle::open(p).is_some())
+            .ok_or_else(|| "未找到 libhiprtc（可设 MFO_HIPRTC_LIB）".to_string())?;
+        let rtc_lib = LibHandle::open(&rtc_path).ok_or("libhiprtc 加载失败")?;
+        let inc = rocm_include().ok_or("找不到 hip/hip_runtime.h（设 MFO_HIP_INCLUDE）")?;
+        for cand in lib_candidates() {
+            let lib = match LibHandle::open(&cand) {
+                Some(l) => l,
+                None => continue,
+            };
+            macro_rules! sym {
+                ($lib:expr, $name:literal, $ty:ty) => {{
+                    match $lib.symbol($name) {
+                        Some(p) => std::mem::transmute::<*mut c_void, $ty>(p),
+                        None => {
+                            last = format!("缺少符号 {}", $name);
+                            continue;
+                        }
+                    }
+                }};
+            }
+            let rt = unsafe {
+                Runtime {
+                    init: sym!(lib, "hipInit", FnInit),
+                    count: sym!(lib, "hipGetDeviceCount", FnCount),
+                    set_device: sym!(lib, "hipSetDevice", FnSet),
+                    malloc: sym!(lib, "hipMalloc", FnMalloc),
+                    free: sym!(lib, "hipFree", FnFree),
+                    memcpy: sym!(lib, "hipMemcpy", FnMemcpy),
+                    sync: sym!(lib, "hipDeviceSynchronize", FnSync),
+                    props: sym!(lib, "hipGetDeviceProperties", FnProps),
+                    err_name: sym!(lib, "hipGetErrorName", FnErrName),
+                    mod_load: sym!(lib, "hipModuleLoadData", FnModLoad),
+                    mod_func: sym!(lib, "hipModuleGetFunction", FnModFunc),
+                    launch: sym!(lib, "hipModuleLaunchKernel", FnLaunch),
+                }
+            };
+            let rtc = unsafe {
+                Rtc {
+                    create: sym!(rtc_lib, "hiprtcCreateProgram", FnCreate),
+                    compile: sym!(rtc_lib, "hiprtcCompileProgram", FnCompile),
+                    log_size: sym!(rtc_lib, "hiprtcGetProgramLogSize", FnSize),
+                    log: sym!(rtc_lib, "hiprtcGetProgramLog", FnText),
+                    code_size: sym!(rtc_lib, "hiprtcGetCodeSize", FnSize),
+                    code: sym!(rtc_lib, "hiprtcGetCode", FnText),
+                    destroy: sym!(rtc_lib, "hiprtcDestroyProgram", FnDestroy),
+                }
+            };
+            unsafe {
+                if (rt.init)(0) != HIP_OK {
+                    last = "hipInit 失败".into();
+                    continue;
+                }
+                let mut count: i32 = 0;
+                if (rt.count)(&mut count) != HIP_OK || count <= 0 {
+                    last = "没有 HIP 设备".into();
+                    continue;
+                }
+                let ord = gpu_ordinal();
+                if ord >= count as usize {
+                    last = format!("HIP 设备序号 {ord} 越界（共 {count}）");
+                    continue;
+                }
+                let e = (rt.set_device)(ord as i32);
+                if e != HIP_OK {
+                    last = format!("hipSetDevice 失败: {}", err(&rt, e));
+                    continue;
+                }
+                let mut prop = vec![0u8; 8192];
+                let (name, arch) = if (rt.props)(prop.as_mut_ptr() as *mut c_void, ord as i32) == HIP_OK {
+                    let end = prop[..256].iter().position(|&b| b == 0).unwrap_or(256);
+                    let name = String::from_utf8_lossy(&prop[..end]).into_owned();
+                    let arch = match prop.windows(3).position(|w| w == b"gfx") {
+                        Some(pos) => {
+                            let mut end = pos + 3;
+                            while end < prop.len()
+                                && (prop[end].is_ascii_alphanumeric() || prop[end] == b'_')
+                            {
+                                end += 1;
+                            }
+                            String::from_utf8_lossy(&prop[pos..end]).into_owned()
+                        }
+                        None => String::new(),
+                    };
+                    (name, arch)
+                } else {
+                    (String::from("HIP device"), String::new())
+                };
+                let arch = if arch.is_empty() {
+                    match std::env::var("MFO_HIP_ARCH") {
+                        Ok(a) => a,
+                        Err(_) => {
+                            last = "无法检测 gfx 架构（设 MFO_HIP_ARCH=gfx1100）".into();
+                            continue;
+                        }
+                    }
+                } else {
+                    arch
+                };
+                let code = match compile(&rtc, &inc, &arch) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        last = e;
+                        continue;
+                    }
+                };
+                let mut module: Module = std::ptr::null_mut();
+                let e = (rt.mod_load)(&mut module, code.as_ptr() as *const c_void);
+                if e != HIP_OK || module.is_null() {
+                    last = format!("hipModuleLoadData 失败: {}", err(&rt, e));
+                    continue;
+                }
+                crate::gpu::gemm::watchdog_start();
+                return Ok(Ctx {
+                    _lib: lib,
+                    _rtc_lib: rtc_lib,
+                    rt,
+                    module,
+                    kernels: RefCell::new(HashMap::new()),
+                    name,
+                    arch,
+                });
+            }
+        }
+        Err(last)
+    }
+
+    fn kernel(&self, name: &'static str) -> Result<Function> {
+        if let Some(&f) = self.kernels.borrow().get(name) {
+            return Ok(f);
+        }
+        let c = CString::new(name).map_err(|e| Error::msg(e.to_string()))?;
+        let mut f: Function = std::ptr::null_mut();
+        unsafe {
+            let e = (self.rt.mod_func)(&mut f, self.module, c.as_ptr());
+            if e != HIP_OK || f.is_null() {
+                return Err(Error::msg(format!(
+                    "hipModuleGetFunction {name} 失败: {}",
+                    err(&self.rt, e)
+                )));
+            }
+        }
+        self.kernels.borrow_mut().insert(name, f);
+        Ok(f)
+    }
+
+    fn gemm(
+        &self,
+        kind: &'static str,
+        m: usize,
+        n: usize,
+        k: usize,
+        a: &[f32],
+        b: &[f32],
+        c: &mut [f32],
+        add: bool,
+    ) -> Result<()> {
+        crate::gpu::gemm::watchdog_begin("hip_gemm");
+        let r = self.gemm_inner(kind, m, n, k, a, b, c, add);
+        crate::gpu::gemm::watchdog_end();
+        r
+    }
+
+    fn gemm_inner(
+        &self,
+        kind: &'static str,
+        m: usize,
+        n: usize,
+        k: usize,
+        a: &[f32],
+        b: &[f32],
+        c: &mut [f32],
+        add: bool,
+    ) -> Result<()> {
+        let f = self.kernel(kind)?;
+        unsafe {
+            let mut pa: *mut c_void = std::ptr::null_mut();
+            let mut pb: *mut c_void = std::ptr::null_mut();
+            let mut pc: *mut c_void = std::ptr::null_mut();
+            let bytes_a = a.len() * 4;
+            let bytes_b = b.len() * 4;
+            let bytes_c = c.len() * 4;
+            if (self.rt.malloc)(&mut pa, bytes_a.max(4)) != HIP_OK {
+                return Err(Error::msg("hipMalloc A 失败"));
+            }
+            if (self.rt.malloc)(&mut pb, bytes_b.max(4)) != HIP_OK {
+                let _ = (self.rt.free)(pa);
+                return Err(Error::msg("hipMalloc B 失败"));
+            }
+            if (self.rt.malloc)(&mut pc, bytes_c.max(4)) != HIP_OK {
+                let _ = (self.rt.free)(pa);
+                let _ = (self.rt.free)(pb);
+                return Err(Error::msg("hipMalloc C 失败"));
+            }
+            let (pa_base, pb_base, pc_base) = (pa, pb, pc);
+            let cleanup = move |rt: &Runtime| {
+                let _ = (rt.free)(pa_base);
+                let _ = (rt.free)(pb_base);
+                let _ = (rt.free)(pc_base);
+            };
+            if (self.rt.memcpy)(pa, a.as_ptr() as *const c_void, bytes_a, MEMCPY_H2D) != HIP_OK
+                || (self.rt.memcpy)(pb, b.as_ptr() as *const c_void, bytes_b, MEMCPY_H2D) != HIP_OK
+                || (add
+                    && (self.rt.memcpy)(pc, c.as_ptr() as *const c_void, bytes_c, MEMCPY_H2D)
+                        != HIP_OK)
+            {
+                let _ = (self.rt.free)(pa);
+                let _ = (self.rt.free)(pb);
+                let _ = (self.rt.free)(pc);
+                return Err(Error::msg("hipMemcpy H2D 失败"));
+            }
+            let mut p_m = m as i32;
+            let mut p_n = n as i32;
+            let mut p_k = k as i32;
+            let mut p_add = i32::from(add);
+            let mut args: Vec<*mut c_void> = vec![
+                &mut p_m as *mut i32 as *mut c_void,
+                &mut p_n as *mut i32 as *mut c_void,
+                &mut p_k as *mut i32 as *mut c_void,
+                &mut pa as *mut *mut c_void as *mut c_void,
+                &mut pb as *mut *mut c_void as *mut c_void,
+                &mut pc as *mut *mut c_void as *mut c_void,
+                &mut p_add as *mut i32 as *mut c_void,
+            ];
+            let gx = (n.div_ceil(64) * 16) as u32;
+            let gy = (m.div_ceil(64) * 16) as u32;
+            let e = (self.rt.launch)(
+                f,
+                gx,
+                gy,
+                1,
+                16,
+                16,
+                1,
+                0,
+                std::ptr::null_mut(),
+                args.as_mut_ptr(),
+                std::ptr::null_mut(),
+            );
+            if e != HIP_OK {
+                cleanup(&self.rt);
+                return Err(Error::msg(format!("hipModuleLaunchKernel 失败: {}", err(&self.rt, e))));
+            }
+            let e = (self.rt.sync)();
+            if e != HIP_OK {
+                cleanup(&self.rt);
+                return Err(Error::msg(format!("hipDeviceSynchronize 失败: {}", err(&self.rt, e))));
+            }
+            let e = (self.rt.memcpy)(c.as_mut_ptr() as *mut c_void, pc, bytes_c, MEMCPY_D2H);
+            cleanup(&self.rt);
+            if e != HIP_OK {
+                return Err(Error::msg("hipMemcpy D2H 失败"));
+            }
+        }
+        if !c.iter().all(|v| v.is_finite()) {
+            return Err(Error::msg("HIP GEMM 输出非有限"));
+        }
+        Ok(())
+    }
+}
+
+fn compile(rtc: &Rtc, inc: &str, arch: &str) -> std::result::Result<Vec<u8>, String> {
+    unsafe {
+        let src = CString::new(SRC).map_err(|e| e.to_string())?;
+        let name = CString::new("microforge_hip.cpp").unwrap();
+        let mut prog: RtcProgram = std::ptr::null_mut();
+        if (rtc.create)(
+            &mut prog,
+            src.as_ptr(),
+            name.as_ptr(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+        ) != RTC_OK
+        {
+            return Err("hiprtcCreateProgram 失败".into());
+        }
+        let opts = [
+            "--std=c++17".to_string(),
+            format!("-I{inc}"),
+            "-D__HIP_PLATFORM_AMD__".to_string(),
+            format!("--offload-arch={arch}"),
+        ];
+        let opt_c: Vec<CString> = opts.iter().map(|o| CString::new(o.as_str()).unwrap()).collect();
+        let opt_p: Vec<*const c_char> = opt_c.iter().map(|o| o.as_ptr()).collect();
+        let rc = (rtc.compile)(prog, opt_p.len() as i32, opt_p.as_ptr());
+        if rc != RTC_OK {
+            let mut sz = 0usize;
+            let _ = (rtc.log_size)(prog, &mut sz);
+            let mut log = vec![0u8; sz.max(1)];
+            let _ = (rtc.log)(prog, log.as_mut_ptr() as *mut c_char);
+            let _ = (rtc.destroy)(&mut prog);
+            return Err(format!(
+                "hiprtc 编译失败 (arch={arch}): {}",
+                String::from_utf8_lossy(&log).trim()
+            ));
+        }
+        let mut sz = 0usize;
+        if (rtc.code_size)(prog, &mut sz) != RTC_OK || sz == 0 {
+            let _ = (rtc.destroy)(&mut prog);
+            return Err("hiprtcGetCodeSize 失败".into());
+        }
+        let mut code = vec![0u8; sz];
+        if (rtc.code)(prog, code.as_mut_ptr() as *mut c_char) != RTC_OK {
+            let _ = (rtc.destroy)(&mut prog);
+            return Err("hiprtcGetCode 失败".into());
+        }
+        let _ = (rtc.destroy)(&mut prog);
+        Ok(code)
+    }
+}
+
+static GLOBAL: OnceLock<Mutex<Option<Ctx>>> = OnceLock::new();
+static ENABLED: OnceLock<bool> = OnceLock::new();
+static PROBE: OnceLock<std::result::Result<String, String>> = OnceLock::new();
+
+fn global() -> &'static Mutex<Option<Ctx>> {
+    GLOBAL.get_or_init(|| Mutex::new(None))
+}
+
+fn requested() -> bool {
+    match std::env::var("MFO_GPU_BACKEND") {
+        Ok(v) => v.eq_ignore_ascii_case("hip") || v.eq_ignore_ascii_case("rocm"),
+        Err(_) => false,
+    }
+}
+
+pub(crate) fn enabled() -> bool {
+    *ENABLED.get_or_init(|| {
+        if !requested() {
+            return false;
+        }
+        match Ctx::open() {
+            Ok(c) => {
+                eprintln!("HIP 后端: {} ({})", c.name, c.arch);
+                *global().lock().unwrap() = Some(c);
+                true
+            }
+            Err(e) => {
+                eprintln!("HIP 后端不可用: {e}");
+                false
+            }
+        }
+    })
+}
+
+fn with_ctx<R>(f: impl FnOnce(&Ctx) -> Result<R>) -> Option<Result<R>> {
+    let mut g = global().lock().ok()?;
+    let c = g.as_mut()?;
+    Some(f(c))
+}
+
+fn cpu_gemm_nt(m: usize, n: usize, k: usize, a: &[f32], b: &[f32], c: &mut [f32]) {
+    for row in 0..m {
+        for col in 0..n {
+            let mut s = 0.0f32;
+            for t in 0..k {
+                s += a[row * k + t] * b[col * k + t];
+            }
+            c[row * n + col] = s;
+        }
+    }
+}
+
+fn max_diff(a: &[f32], b: &[f32]) -> f32 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f32::max)
+}
+
+/// Standalone self-check used by `mforge hip-check`.
+pub(crate) fn gpu_check() -> std::result::Result<String, String> {
+    let ctx = Ctx::open()?;
+    let mut out = String::new();
+    out.push_str(&format!("HIP 设备: {} ({})\n", ctx.name, ctx.arch));
+    let shapes = [
+        (37usize, 53usize, 29usize),
+        (512, 320, 128),
+        (512, 128, 320),
+        (64, 320, 512),
+    ];
+    for &(m, n, k) in &shapes {
+        let a: Vec<f32> = (0..m * k).map(|i| ((i * 7 + 3) % 17) as f32 * 0.1 - 0.8).collect();
+        let b: Vec<f32> = (0..n * k).map(|i| ((i * 5 + 1) % 13) as f32 * 0.1 - 0.6).collect();
+        let mut c = vec![0.0f32; m * n];
+        ctx.gemm("gemm_nt", m, n, k, &a, &b, &mut c, false)
+            .map_err(|e| format!("gemm_nt {m}x{n}x{k} 失败: {e}"))?;
+        let mut r = vec![0.0f32; m * n];
+        cpu_gemm_nt(m, n, k, &a, &b, &mut r);
+        let e = max_diff(&c, &r);
+        out.push_str(&format!("gemm_nt {m}x{n}x{k} 误差 {e:.3e}\n"));
+        if e > 2e-2 * (1.0 + r.iter().fold(0.0f32, |m, v| m.max(v.abs()))) {
+            return Err(format!("gemm_nt {m}x{n}x{k} 误差过大: {e}"));
+        }
+    }
+    // nn / tn layouts with training-like shapes.
+    let (m, n, k) = (512usize, 128usize, 320usize);
+    let a: Vec<f32> = (0..m * k).map(|i| ((i * 3 + 1) % 19) as f32 * 0.05 - 0.4).collect();
+    let b: Vec<f32> = (0..k * n).map(|i| ((i * 11 + 5) % 17) as f32 * 0.05 - 0.3).collect();
+    let mut c = vec![0.0f32; m * n];
+    ctx.gemm("gemm_nn", m, n, k, &a, &b, &mut c, false)
+        .map_err(|e| format!("gemm_nn 失败: {e}"))?;
+    let mut r = vec![0.0f32; m * n];
+    for row in 0..m {
+        for col in 0..n {
+            let mut s = 0.0f32;
+            for t in 0..k {
+                s += a[row * k + t] * b[t * n + col];
+            }
+            r[row * n + col] = s;
+        }
+    }
+    let e = max_diff(&c, &r);
+    out.push_str(&format!("gemm_nn 误差 {e:.3e}\n"));
+    if e > 2e-2 * (1.0 + r.iter().fold(0.0f32, |m, v| m.max(v.abs()))) {
+        return Err(format!("gemm_nn 误差过大: {e}"));
+    }
+    let (m, n, k) = (320usize, 128usize, 512usize);
+    let a: Vec<f32> = (0..k * m).map(|i| ((i * 13 + 7) % 23) as f32 * 0.05 - 0.5).collect();
+    let b: Vec<f32> = (0..k * n).map(|i| ((i * 17 + 9) % 29) as f32 * 0.05 - 0.4).collect();
+    let mut c = vec![0.0f32; m * n];
+    ctx.gemm("gemm_tn", m, n, k, &a, &b, &mut c, false)
+        .map_err(|e| format!("gemm_tn 失败: {e}"))?;
+    let mut r = vec![0.0f32; m * n];
+    for row in 0..m {
+        for col in 0..n {
+            let mut s = 0.0f32;
+            for t in 0..k {
+                s += a[t * m + row] * b[t * n + col];
+            }
+            r[row * n + col] = s;
+        }
+    }
+    let e = max_diff(&c, &r);
+    out.push_str(&format!("gemm_tn 误差 {e:.3e}\n"));
+    if e > 2e-2 * (1.0 + r.iter().fold(0.0f32, |m, v| m.max(v.abs()))) {
+        return Err(format!("gemm_tn 误差过大: {e}"));
+    }
+    PROBE.get_or_init(|| Ok(out.clone()));
+    Ok(format!("{out}HIP GEMM kernel 编译并执行成功"))
+}
+
+/// Cached probe used by the transformer GPU path.
+pub(crate) fn probe_ok() -> bool {
+    match PROBE.get_or_init(|| gpu_check()) {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("HIP 自检失败: {e}");
+            false
+        }
+    }
+}
+
+pub(crate) fn linear_fwd(w: &[f32], x: &[f32], y: &mut [f32], n: usize, o: usize, i: usize) -> bool {
+    if !enabled() || !probe_ok() {
+        return false;
+    }
+    with_ctx(|c| c.gemm("gemm_nt", n, o, i, x, w, y, false)).is_some_and(|r| r.is_ok())
+}
+
+pub(crate) fn linear_bwd_x(w: &[f32], dy: &[f32], dx: &mut [f32], n: usize, o: usize, i: usize) -> bool {
+    if !enabled() || !probe_ok() {
+        return false;
+    }
+    with_ctx(|c| c.gemm("gemm_nn", n, i, o, dy, w, dx, false)).is_some_and(|r| r.is_ok())
+}
+
+pub(crate) fn linear_bwd_w(gw: &mut [f32], dy: &[f32], x: &[f32], n: usize, o: usize, i: usize) -> bool {
+    if !enabled() || !probe_ok() {
+        return false;
+    }
+    let add = !crate::transformer::fresh_grads();
+    with_ctx(|c| c.gemm("gemm_tn", o, i, n, dy, x, gw, add)).is_some_and(|r| r.is_ok())
+}
