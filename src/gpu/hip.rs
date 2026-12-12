@@ -87,7 +87,7 @@ struct Rtc {
     destroy: FnDestroy,
 }
 
-const SRC: &str = r#"#include <hip/hip_runtime.h>
+pub(crate) const SRC: &str = r#"#include <hip/hip_runtime.h>
 #define TS 16
 #define BM 64
 #define BN 64
@@ -180,6 +180,10 @@ fn err(rt: &Runtime, e: HipError) -> String {
             CStr::from_ptr(p).to_string_lossy().into_owned()
         }
     }
+}
+
+pub(crate) fn libs_present() -> bool {
+    lib_candidates().iter().any(|p| std::path::Path::new(p).exists() || super::dl::LibHandle::open(p).is_some())
 }
 
 fn lib_candidates() -> Vec<String> {
@@ -1000,6 +1004,10 @@ pub(crate) fn probe_ok() -> bool {
 /// * `MFO_HIP_BWD=cpu`  -> always CPU
 /// * `MFO_HIP_BWD=auto` (default) -> HIP only when the GEMM is large enough to
 ///   amortise the host<->device copies (small dW/dX are faster on CPU).
+pub(crate) fn bwd_allowed_pub(n: usize, o: usize, i: usize) -> bool {
+    hip_bwd_allowed(n, o, i)
+}
+
 fn hip_bwd_allowed(n: usize, o: usize, i: usize) -> bool {
     let allow = match std::env::var("MFO_HIP_BWD").as_deref() {
         Ok("gpu") => true,

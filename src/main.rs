@@ -50,7 +50,7 @@ fn maybe_inhibit() {
         return;
     }
     let first = std::env::args().nth(1).unwrap_or_default();
-    if matches!(first.as_str(), "version" | "help" | "--help" | "-h" | "gpu-check" | "hip-check") {
+    if matches!(first.as_str(), "version" | "help" | "--help" | "-h" | "gpu-check" | "hip-check" | "cuda-check") {
         return;
     }
     // Only wrap when logind inhibitors are actually available (root/servers
@@ -111,7 +111,7 @@ fn main() {
     #[cfg(windows)]
     let info_cmd = matches!(
         args.first().map(String::as_str),
-        Some("version" | "help" | "--help" | "-h" | "gpu-check" | "hip-check")
+        Some("version" | "help" | "--help" | "-h" | "gpu-check" | "hip-check" | "cuda-check")
     );
     #[cfg(windows)]
     if !no_admin && !info_cmd && !priority::is_elevated() {

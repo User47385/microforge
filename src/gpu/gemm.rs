@@ -1196,6 +1196,12 @@ pub(crate) fn gpu_ordinal() -> usize {
 }
 
 pub(crate) fn enabled() -> bool {
+    if crate::gpu::backend::enabled() {
+        return true;
+    }
+    if !crate::gpu::backend::opencl_active() {
+        return false;
+    }
     *ENABLED.get_or_init(|| {
         if !env_on() {
             return false;
@@ -1241,8 +1247,12 @@ pub(crate) fn linear_fwd_multi(
     i: usize,
 ) -> bool {
     if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[gpu] linear_fwd_multi start"); }
-    if crate::gpu::hip::linear_fwd_multi(ws, x, ys, n, o, i) {
+    if crate::gpu::backend::linear_fwd_multi(ws, x, ys, n, o, i) {
         return true;
+    }
+    // OpenCL 后端默认停用；仅 MFO_GPU_BACKEND=opencl 时保留调试路径。
+    if !crate::gpu::backend::opencl_active() {
+        return false;
     }
     if !enabled() || broken() || ws.is_empty() || ws.len() != ys.len() || !min_work(n, o, i) {
         return false;
@@ -1272,8 +1282,12 @@ pub(crate) fn linear_bwd_w_multi(
     i: usize,
 ) -> bool {
     if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[gpu] linear_bwd_w_multi start"); }
-    if crate::gpu::hip::linear_bwd_w_multi(gws, dys, x, n, o, i) {
+    if crate::gpu::backend::linear_bwd_w_multi(gws, dys, x, n, o, i) {
         return true;
+    }
+    // OpenCL 后端默认停用；仅 MFO_GPU_BACKEND=opencl 时保留调试路径。
+    if !crate::gpu::backend::opencl_active() {
+        return false;
     }
     if !bwd_gpu_enabled() || !enabled() || broken() || gws.is_empty() || gws.len() != dys.len() || !min_work(n, o, i) {
         return false;
@@ -1299,8 +1313,12 @@ pub(crate) fn linear_fwd(
     i: usize,
 ) -> bool {
     if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[gpu] linear_fwd start"); }
-    if crate::gpu::hip::linear_fwd(w, x, y, n, o, i) {
+    if crate::gpu::backend::linear_fwd(w, x, y, n, o, i) {
         return true;
+    }
+    // OpenCL 后端默认停用；仅 MFO_GPU_BACKEND=opencl 时保留调试路径。
+    if !crate::gpu::backend::opencl_active() {
+        return false;
     }
     if !enabled() || broken() || !min_work(n, o, i) {
         return false;
@@ -1329,8 +1347,12 @@ pub(crate) fn linear_bwd_x(
     i: usize,
 ) -> bool {
     if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[gpu] linear_bwd_x start"); }
-    if crate::gpu::hip::linear_bwd_x(w, dy, dx, n, o, i) {
+    if crate::gpu::backend::linear_bwd_x(w, dy, dx, n, o, i) {
         return true;
+    }
+    // OpenCL 后端默认停用；仅 MFO_GPU_BACKEND=opencl 时保留调试路径。
+    if !crate::gpu::backend::opencl_active() {
+        return false;
     }
     if !bwd_gpu_enabled() || !enabled() || broken() || !min_work(n, o, i) {
         return false;
@@ -1359,8 +1381,12 @@ pub(crate) fn linear_bwd_w(
     i: usize,
 ) -> bool {
     if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[gpu] linear_bwd_w start"); }
-    if crate::gpu::hip::linear_bwd_w(gw, dy, x, n, o, i) {
+    if crate::gpu::backend::linear_bwd_w(gw, dy, x, n, o, i) {
         return true;
+    }
+    // OpenCL 后端默认停用；仅 MFO_GPU_BACKEND=opencl 时保留调试路径。
+    if !crate::gpu::backend::opencl_active() {
+        return false;
     }
     if !bwd_gpu_enabled() || !enabled() || broken() || !min_work(n, o, i) {
         return false;
@@ -1507,6 +1533,7 @@ pub(crate) fn attention_fwd(
     hd: usize,
     scale: f32,
 ) -> bool {
+    if !crate::gpu::backend::opencl_active() { return false; }
     if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[gpu] attention_fwd start"); }
     // Fused attention kernels are opt-in: the atomics-based backward hangs
     // some older AMD drivers (GPU reset), so GEMM-only offload is the default.
@@ -1551,6 +1578,7 @@ pub(crate) fn attention_bwd(
     hd: usize,
     scale: f32,
 ) -> bool {
+    if !crate::gpu::backend::opencl_active() { return false; }
     if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[gpu] attention_bwd start"); }
     if std::env::var_os("MFO_GPU_ATTN").is_none() {
         return false;

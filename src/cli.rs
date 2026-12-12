@@ -190,6 +190,7 @@ pub fn dispatch(cmd: &str, args: &[String]) -> Result<()> {
         "lm-train" => cmd_lm_train(args),
         "gpu-check" => gpu_check(args),
         "hip-check" | "rocm-check" => hip_check(args),
+        "cuda-check" | "nvidia-check" => cuda_check(args),
         "chat" => cmd_chat(args),
         "gguf" => cmd_gguf(args),
         "lm-generate" => cmd_lm_generate(args),
@@ -367,6 +368,12 @@ fn cmd_worker(args: &[String]) -> Result<()> {
     worker_run(&opts)
 }
 
+fn cuda_check(_args: &[String]) -> Result<()> {
+    let report = crate::gpu::cuda::gpu_check().map_err(crate::error::Error::msg)?;
+    println!("{report}");
+    Ok(())
+}
+
 fn hip_check(_args: &[String]) -> Result<()> {
     let report = crate::gpu::hip::gpu_check().map_err(crate::error::Error::msg)?;
     println!("{report}");
@@ -406,11 +413,12 @@ pub(crate) fn setup_gpu_only() -> Result<()> {
     }
     if !crate::gpu::gemm::enabled() {
         return Err(crate::error::Error::msg(
-            "纯 GPU 模式需要可用的 GPU：OpenCL 先跑 `gpu-check`，HIP/ROCm 先跑 `hip-check`（并设 MFO_GPU_BACKEND=hip）；多卡用 MFO_GPU_DEVICE=<序号>。",
+            "纯 GPU 模式需要可用的 GPU：AMD 先跑 `hip-check`，NVIDIA 先跑 `cuda-check`；后端默认自动检测，多卡用 MFO_GPU_DEVICE=<序号>。",
         ));
     }
     eprintln!(
-        "纯 GPU 模式：OpenCL GEMM/attention 全量加速（设备序号 {}，MFO_GPU_SPLIT={}）",
+        "纯 GPU 模式：{} 后端 GEMM 加速（设备序号 {}，MFO_GPU_SPLIT={}）",
+        format!("{:?}", crate::gpu::backend::vendor()).to_lowercase(),
         crate::gpu::gemm::gpu_ordinal(),
         std::env::var("MFO_GPU_SPLIT").unwrap_or_default()
     );
@@ -533,7 +541,8 @@ pub fn print_help() {
   inspect   --data data.bin
   info      [--device cpu|gpu|gpu:N|cuda:N|musa:N|ascend:N|opencl:N|auto]   # 查看构建与设备可用性
   gpu-check                                                                # OpenCL GEMM/融合 kernel 自检（真机验证）
-  hip-check                                                                # AMD HIP/ROCm GEMM 自检（MFO_GPU_BACKEND=hip 时使用）
+  hip-check                                                                # AMD HIP/ROCm GEMM 自检
+  cuda-check                                                               # NVIDIA CUDA GEMM 自检
   --opt：优化2.0 = CPU 优化 + 自动 GPU（GEMM offload；真机 AMD 验证通过）。
     GPU attention 默认关（老驱动可能 GPU reset），可用 MFO_GPU_ATTN=1 开启。
     也可显式 --gpu-transformer；自检失败/错误自动回退 CPU。
