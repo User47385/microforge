@@ -1013,6 +1013,7 @@ pub(crate) fn linear_bwd_w_multi(
 }
 
 pub(crate) fn linear_fwd(w: &[f32], x: &[f32], y: &mut [f32], n: usize, o: usize, i: usize) -> bool {
+    if std::env::var("MFO_HIP_FWD").map(|v| v == "0").unwrap_or(false) { return false; }
     if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[hip] linear_fwd {n}x{o}x{i}"); }
     if !enabled() || !probe_ok() {
         return false;
@@ -1021,6 +1022,7 @@ pub(crate) fn linear_fwd(w: &[f32], x: &[f32], y: &mut [f32], n: usize, o: usize
 }
 
 pub(crate) fn linear_bwd_x(w: &[f32], dy: &[f32], dx: &mut [f32], n: usize, o: usize, i: usize) -> bool {
+    if std::env::var("MFO_HIP_BWD_X").map(|v| v == "0").unwrap_or(false) { return false; }
     if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[hip] linear_bwd_x {n}x{o}x{i}"); }
     if !enabled() || !probe_ok() {
         return false;
@@ -1029,6 +1031,7 @@ pub(crate) fn linear_bwd_x(w: &[f32], dy: &[f32], dx: &mut [f32], n: usize, o: u
 }
 
 pub(crate) fn linear_bwd_w(gw: &mut [f32], dy: &[f32], x: &[f32], n: usize, o: usize, i: usize) -> bool {
+    if std::env::var("MFO_HIP_BWD_W").map(|v| v == "0").unwrap_or(false) { return false; }
     if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[hip] linear_bwd_w {n}x{o}x{i}"); }
     if !enabled() || !probe_ok() {
         return false;
