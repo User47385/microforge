@@ -1001,11 +1001,19 @@ pub(crate) fn probe_ok() -> bool {
 /// * `MFO_HIP_BWD=auto` (default) -> HIP only when the GEMM is large enough to
 ///   amortise the host<->device copies (small dW/dX are faster on CPU).
 fn hip_bwd_allowed(n: usize, o: usize, i: usize) -> bool {
-    match std::env::var("MFO_HIP_BWD").as_deref() {
+    let allow = match std::env::var("MFO_HIP_BWD").as_deref() {
         Ok("gpu") => true,
         Ok("cpu") => false,
         _ => (n as u128) * (o as u128) * (i as u128) >= 2_000_000_000,
+    };
+    if std::env::var_os("MFO_GPU_TRACE").is_some() {
+        eprintln!(
+            "[hip] bwd {} (n={n} o={o} i={i}, n*o*i={})",
+            if allow { "HIP" } else { "CPU" },
+            (n as u128) * (o as u128) * (i as u128)
+        );
     }
+    allow
 }
 
 pub(crate) fn linear_fwd_multi(
