@@ -995,6 +995,19 @@ pub(crate) fn probe_ok() -> bool {
     }
 }
 
+/// Backward GEMM backend policy:
+/// * `MFO_HIP_BWD=gpu`  -> always HIP
+/// * `MFO_HIP_BWD=cpu`  -> always CPU
+/// * `MFO_HIP_BWD=auto` (default) -> HIP only when the GEMM is large enough to
+///   amortise the host<->device copies (small dW/dX are faster on CPU).
+fn hip_bwd_allowed(n: usize, o: usize, i: usize) -> bool {
+    match std::env::var("MFO_HIP_BWD").as_deref() {
+        Ok("gpu") => true,
+        Ok("cpu") => false,
+        _ => (n as u128) * (o as u128) * (i as u128) >= 2_000_000_000,
+    }
+}
+
 pub(crate) fn linear_fwd_multi(
     ws: &[&[f32]], x: &[f32], ys: &mut [&mut [f32]], n: usize, o: usize, i: usize,
 ) -> bool {
@@ -1007,6 +1020,8 @@ pub(crate) fn linear_bwd_w_multi(
     gws: &mut [&mut [f32]], dys: &[&[f32]], x: &[f32], n: usize, o: usize, i: usize,
 ) -> bool {
     if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[hip] linear_bwd_w_multi {n}x{o}x{i}"); }
+    if std::env::var("MFO_HIP_BWD_W").map(|v| v == "0").unwrap_or(false) { return false; }
+    if !hip_bwd_allowed(n, o, i) { return false; }
     if !enabled() || !probe_ok() || gws.is_empty() || gws.len() != dys.len() { return false; }
     let add = !crate::transformer::fresh_grads();
     with_ctx(|c| unsafe { c.multi_tn(gws, dys, x, o, i, n, add) }).is_some_and(|r| r.is_ok())
@@ -1023,6 +1038,7 @@ pub(crate) fn linear_fwd(w: &[f32], x: &[f32], y: &mut [f32], n: usize, o: usize
 
 pub(crate) fn linear_bwd_x(w: &[f32], dy: &[f32], dx: &mut [f32], n: usize, o: usize, i: usize) -> bool {
     if std::env::var("MFO_HIP_BWD_X").map(|v| v == "0").unwrap_or(false) { return false; }
+    if !hip_bwd_allowed(n, o, i) { return false; }
     if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[hip] linear_bwd_x {n}x{o}x{i}"); }
     if !enabled() || !probe_ok() {
         return false;
@@ -1032,6 +1048,7 @@ pub(crate) fn linear_bwd_x(w: &[f32], dy: &[f32], dx: &mut [f32], n: usize, o: u
 
 pub(crate) fn linear_bwd_w(gw: &mut [f32], dy: &[f32], x: &[f32], n: usize, o: usize, i: usize) -> bool {
     if std::env::var("MFO_HIP_BWD_W").map(|v| v == "0").unwrap_or(false) { return false; }
+    if !hip_bwd_allowed(n, o, i) { return false; }
     if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[hip] linear_bwd_w {n}x{o}x{i}"); }
     if !enabled() || !probe_ok() {
         return false;
