@@ -156,6 +156,7 @@ struct Ctx {
     kernels: RefCell<HashMap<&'static str, Function>>,
     wcache: RefCell<HashMap<(usize, usize), (u64, *mut c_void)>>,
     wbytes: std::cell::Cell<usize>,
+    free: RefCell<Vec<(*mut c_void, usize)>>,
     name: String,
     arch: String,
 }
@@ -372,6 +373,7 @@ impl Ctx {
                     kernels: RefCell::new(HashMap::new()),
                     wcache: RefCell::new(HashMap::new()),
                     wbytes: std::cell::Cell::new(0),
+                    free: RefCell::new(Vec::new()),
                     name,
                     arch,
                 });
@@ -430,6 +432,162 @@ impl Ctx {
             self.wbytes.set(self.wbytes.get() + bytes);
         }
         Ok(b)
+    }
+
+    unsafe fn buffer(&self, bytes: usize) -> Result<*mut c_void> {
+        let bytes = bytes.max(4);
+        let pos = {
+            let f = self.free.borrow();
+            f.iter().position(|(_, sz)| *sz == bytes)
+        };
+        if let Some(pos) = pos {
+            return Ok(self.free.borrow_mut().swap_remove(pos).0);
+        }
+        let mut p: *mut c_void = std::ptr::null_mut();
+        if (self.rt.malloc)(&mut p, bytes) != HIP_OK {
+            return Err(Error::msg("hipMalloc 失败"));
+        }
+        Ok(p)
+    }
+
+    unsafe fn release(&self, p: *mut c_void, bytes: usize) {
+        let bytes = bytes.max(4);
+        let mut f = self.free.borrow_mut();
+        if f.len() < 256 {
+            f.push((p, bytes));
+        } else {
+            let _ = (self.rt.free)(p);
+        }
+    }
+
+    unsafe fn enqueue(&self, kind: &'static str, m: usize, n: usize, k: usize,
+                      pa: *mut c_void, pb: *mut c_void, pc: *mut c_void, add: bool) -> Result<()> {
+        let f = self.kernel(kind)?;
+        let mut p_m = m as i32;
+        let mut p_n = n as i32;
+        let mut p_k = k as i32;
+        let mut p_add = i32::from(add);
+        let mut aa = pa;
+        let mut bb = pb;
+        let mut cc = pc;
+        let mut args: Vec<*mut c_void> = vec![
+            &mut p_m as *mut i32 as *mut c_void,
+            &mut p_n as *mut i32 as *mut c_void,
+            &mut p_k as *mut i32 as *mut c_void,
+            &mut aa as *mut *mut c_void as *mut c_void,
+            &mut bb as *mut *mut c_void as *mut c_void,
+            &mut cc as *mut *mut c_void as *mut c_void,
+            &mut p_add as *mut i32 as *mut c_void,
+        ];
+        let gx = (n.div_ceil(64) * 16) as u32;
+        let gy = (m.div_ceil(64) * 16) as u32;
+        let e = (self.rt.launch)(
+            f, gx, gy, 1, 16, 16, 1, 0,
+            std::ptr::null_mut(), args.as_mut_ptr(), std::ptr::null_mut(),
+        );
+        if e != HIP_OK {
+            return Err(Error::msg(format!("hipModuleLaunchKernel 失败: {}", err(&self.rt, e))));
+        }
+        Ok(())
+    }
+
+    fn sync(&self) -> Result<()> {
+        let e = unsafe { (self.rt.sync)() };
+        if e != HIP_OK {
+            return Err(Error::msg(format!("hipDeviceSynchronize 失败: {}", err(&self.rt, e))));
+        }
+        Ok(())
+    }
+
+    /// Batched forward: same x, several weights -> one upload + one sync.
+    unsafe fn multi_nt(&self, ws: &[&[f32]], x: &[f32], ys: &mut [&mut [f32]],
+                       m: usize, n: usize, k: usize) -> Result<()> {
+        crate::gpu::gemm::watchdog_begin("hip_multi_nt");
+        let r = (|| {
+            let xa = self.buffer(x.len() * 4)?;
+            if (self.rt.memcpy)(xa, x.as_ptr() as *const c_void, x.len() * 4, MEMCPY_H2D) != HIP_OK {
+                self.release(xa, x.len() * 4);
+                return Err(Error::msg("hipMemcpy multi x 失败"));
+            }
+            let mut outs: Vec<(*mut c_void, usize)> = Vec::new();
+            for (w, y) in ws.iter().zip(ys.iter_mut()) {
+                let wb = match self.cached_weight(w) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.release(xa, x.len() * 4);
+                        for (p, b) in outs { self.release(p, b); }
+                        return Err(e);
+                    }
+                };
+                let yb = self.buffer(y.len() * 4)?;
+                if let Err(e) = self.enqueue("gemm_nt", m, n, k, xa, wb, yb, false) {
+                    self.release(yb, y.len() * 4);
+                    self.release(xa, x.len() * 4);
+                    for (p, b) in outs { self.release(p, b); }
+                    return Err(e);
+                }
+                outs.push((yb, y.len() * 4));
+            }
+            self.sync()?;
+            for ((yb, _), y) in outs.iter().zip(ys.iter_mut()) {
+                let e = (self.rt.memcpy)(y.as_mut_ptr() as *mut c_void, *yb, y.len() * 4, MEMCPY_D2H);
+                if e != HIP_OK { return Err(Error::msg("hipMemcpy multi D2H 失败")); }
+            }
+            for (p, b) in outs { self.release(p, b); }
+            self.release(xa, x.len() * 4);
+            Ok(())
+        })();
+        crate::gpu::gemm::watchdog_end();
+        r
+    }
+
+    /// Batched weight grads: same x, several (dy, gw) -> one upload + one sync.
+    unsafe fn multi_tn(&self, gws: &mut [&mut [f32]], dys: &[&[f32]], x: &[f32],
+                       m: usize, n: usize, k: usize, add: bool) -> Result<()> {
+        crate::gpu::gemm::watchdog_begin("hip_multi_tn");
+        let r = (|| {
+            let xb = self.buffer(x.len() * 4)?;
+            if (self.rt.memcpy)(xb, x.as_ptr() as *const c_void, x.len() * 4, MEMCPY_H2D) != HIP_OK {
+                self.release(xb, x.len() * 4);
+                return Err(Error::msg("hipMemcpy multi x 失败"));
+            }
+            let mut outs: Vec<(*mut c_void, usize, *mut c_void, usize)> = Vec::new();
+            for (dy, gw) in dys.iter().zip(gws.iter_mut()) {
+                let da = self.buffer(dy.len() * 4)?;
+                let cb = self.buffer(gw.len() * 4)?;
+                if (self.rt.memcpy)(da, dy.as_ptr() as *const c_void, dy.len() * 4, MEMCPY_H2D) != HIP_OK {
+                    self.release(da, dy.len() * 4); self.release(cb, gw.len() * 4);
+                    self.release(xb, x.len() * 4);
+                    for (da, db, cb, cbb) in outs { self.release(da, db); self.release(cb, cbb); }
+                    return Err(Error::msg("hipMemcpy multi dy 失败"));
+                }
+                if add && (self.rt.memcpy)(cb, gw.as_ptr() as *const c_void, gw.len() * 4, MEMCPY_H2D) != HIP_OK {
+                    self.release(da, dy.len() * 4); self.release(cb, gw.len() * 4);
+                    self.release(xb, x.len() * 4);
+                    for (da, db, cb, cbb) in outs { self.release(da, db); self.release(cb, cbb); }
+                    return Err(Error::msg("hipMemcpy multi gw 失败"));
+                }
+                if let Err(e) = self.enqueue("gemm_tn", m, n, k, da, xb, cb, add) {
+                    self.release(da, dy.len() * 4); self.release(cb, gw.len() * 4);
+                    self.release(xb, x.len() * 4);
+                    for (da, db, cb, cbb) in outs { self.release(da, db); self.release(cb, cbb); }
+                    return Err(e);
+                }
+                outs.push((da, dy.len() * 4, cb, gw.len() * 4));
+            }
+            self.sync()?;
+            for ((_, _, cb, _), gw) in outs.iter().zip(gws.iter_mut()) {
+                let e = (self.rt.memcpy)(gw.as_mut_ptr() as *mut c_void, *cb, gw.len() * 4, MEMCPY_D2H);
+                if e != HIP_OK { return Err(Error::msg("hipMemcpy multi gw D2H 失败")); }
+            }
+            for (da, db, cb, cbb) in outs {
+                self.release(da, db); self.release(cb, cbb);
+            }
+            self.release(xb, x.len() * 4);
+            Ok(())
+        })();
+        crate::gpu::gemm::watchdog_end();
+        r
     }
 
     fn gemm(
@@ -764,6 +922,56 @@ fn gpu_check_ctx(ctx: &Ctx) -> std::result::Result<String, String> {
     ctx.gemm("gemm_nt", wm, wn, wk, &wa, &ww, &mut wy, false, true)
         .map_err(|e| format!("weight-cache gemm_nt(step2) 失败: {e}"))?;
     out.push_str("weight-cache gemm 完成\n");
+
+    // Batched multi-GEMM paths (used when MFO_GPU_MULTI=1).
+    let (mm, mn, mk) = (128usize, 96usize, 64usize);
+    let mx: Vec<f32> = (0..mm * mk).map(|i| ((i * 3 + 2) % 13) as f32 * 0.05 - 0.3).collect();
+    let mw1: Vec<f32> = (0..mn * mk).map(|i| ((i * 5 + 1) % 17) as f32 * 0.05 - 0.2).collect();
+    let mw2: Vec<f32> = (0..mn * mk).map(|i| ((i * 7 + 4) % 19) as f32 * 0.05 - 0.25).collect();
+    let mut my1 = vec![0.0f32; mm * mn];
+    let mut my2 = vec![0.0f32; mm * mn];
+    unsafe {
+        ctx.multi_nt(&[&mw1, &mw2], &mx, &mut [&mut my1, &mut my2], mm, mn, mk)
+            .map_err(|e| format!("multi_nt 失败: {e}"))?;
+    }
+    let mut mr1 = vec![0.0f32; mm * mn];
+    let mut mr2 = vec![0.0f32; mm * mn];
+    cpu_gemm_nt(mm, mn, mk, &mx, &mw1, &mut mr1);
+    cpu_gemm_nt(mm, mn, mk, &mx, &mw2, &mut mr2);
+    let e1 = max_diff(&my1, &mr1).max(max_diff(&my2, &mr2));
+    out.push_str(&format!("multi_nt 误差 {e1:.3e}\n"));
+    if e1 > 2e-2 * (1.0 + mr1.iter().fold(0.0f32, |m, v| m.max(v.abs()))) {
+        return Err(format!("multi_nt 误差过大: {e1}"));
+    }
+    let (tm, tn, tk) = (96usize, 64usize, 128usize);
+    let tdy1: Vec<f32> = (0..tk * tm).map(|i| ((i * 3 + 1) % 11) as f32 * 0.05).collect();
+    let tdy2: Vec<f32> = (0..tk * tm).map(|i| ((i * 7 + 2) % 13) as f32 * 0.05).collect();
+    let tx: Vec<f32> = (0..tk * tn).map(|i| ((i * 5 + 3) % 17) as f32 * 0.05).collect();
+    let mut tg1 = vec![0.0f32; tm * tn];
+    let mut tg2 = vec![0.0f32; tm * tn];
+    unsafe {
+        ctx.multi_tn(&mut [&mut tg1, &mut tg2], &[&tdy1, &tdy2], &tx, tm, tn, tk, false)
+            .map_err(|e| format!("multi_tn 失败: {e}"))?;
+    }
+    let mut tr1 = vec![0.0f32; tm * tn];
+    let mut tr2 = vec![0.0f32; tm * tn];
+    for row in 0..tm {
+        for col in 0..tn {
+            let mut s1 = 0.0f32;
+            let mut s2 = 0.0f32;
+            for t in 0..tk {
+                s1 += tdy1[t * tm + row] * tx[t * tn + col];
+                s2 += tdy2[t * tm + row] * tx[t * tn + col];
+            }
+            tr1[row * tn + col] = s1;
+            tr2[row * tn + col] = s2;
+        }
+    }
+    let e2 = max_diff(&tg1, &tr1).max(max_diff(&tg2, &tr2));
+    out.push_str(&format!("multi_tn 误差 {e2:.3e}\n"));
+    if e2 > 2e-2 * (1.0 + tr1.iter().fold(0.0f32, |m, v| m.max(v.abs()))) {
+        return Err(format!("multi_tn 误差过大: {e2}"));
+    }
     Ok(format!("{out}HIP GEMM kernel 编译并执行成功"))
 }
 
@@ -785,6 +993,23 @@ pub(crate) fn probe_ok() -> bool {
             false
         }
     }
+}
+
+pub(crate) fn linear_fwd_multi(
+    ws: &[&[f32]], x: &[f32], ys: &mut [&mut [f32]], n: usize, o: usize, i: usize,
+) -> bool {
+    if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[hip] linear_fwd_multi {n}x{o}x{i}"); }
+    if !enabled() || !probe_ok() || ws.is_empty() || ws.len() != ys.len() { return false; }
+    with_ctx(|c| unsafe { c.multi_nt(ws, x, ys, n, o, i) }).is_some_and(|r| r.is_ok())
+}
+
+pub(crate) fn linear_bwd_w_multi(
+    gws: &mut [&mut [f32]], dys: &[&[f32]], x: &[f32], n: usize, o: usize, i: usize,
+) -> bool {
+    if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[hip] linear_bwd_w_multi {n}x{o}x{i}"); }
+    if !enabled() || !probe_ok() || gws.is_empty() || gws.len() != dys.len() { return false; }
+    let add = !crate::transformer::fresh_grads();
+    with_ctx(|c| unsafe { c.multi_tn(gws, dys, x, o, i, n, add) }).is_some_and(|r| r.is_ok())
 }
 
 pub(crate) fn linear_fwd(w: &[f32], x: &[f32], y: &mut [f32], n: usize, o: usize, i: usize) -> bool {

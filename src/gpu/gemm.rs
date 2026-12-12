@@ -1241,6 +1241,9 @@ pub(crate) fn linear_fwd_multi(
     i: usize,
 ) -> bool {
     if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[gpu] linear_fwd_multi start"); }
+    if crate::gpu::hip::linear_fwd_multi(ws, x, ys, n, o, i) {
+        return true;
+    }
     if !enabled() || broken() || ws.is_empty() || ws.len() != ys.len() || !min_work(n, o, i) {
         return false;
     }
@@ -1269,6 +1272,9 @@ pub(crate) fn linear_bwd_w_multi(
     i: usize,
 ) -> bool {
     if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[gpu] linear_bwd_w_multi start"); }
+    if crate::gpu::hip::linear_bwd_w_multi(gws, dys, x, n, o, i) {
+        return true;
+    }
     if !bwd_gpu_enabled() || !enabled() || broken() || gws.is_empty() || gws.len() != dys.len() || !min_work(n, o, i) {
         return false;
     }
@@ -1462,6 +1468,10 @@ fn bwd_gpu_enabled() -> bool {
 /// Called after every optimizer step: invalidates cached device weights.
 pub(crate) fn bump_param_generation() {
     PARAM_GEN.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn param_generation() -> u64 {
+    PARAM_GEN.load(Ordering::Relaxed)
 }
 
 fn broken() -> bool {
