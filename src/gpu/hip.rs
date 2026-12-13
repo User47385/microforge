@@ -2209,11 +2209,11 @@ impl Ctx {
             cleanup(self);
             return Err(Error::msg("attention bwd H2D 失败"));
         }
-        if let Err(e) = self.dev_zero(dkp, kvb) {
+        if let Err(e) = self.dev_zero(dkp, b * cap * d) {
             cleanup(self);
             return Err(e);
         }
-        if let Err(e) = self.dev_zero(dvp, kvb) {
+        if let Err(e) = self.dev_zero(dvp, b * cap * d) {
             cleanup(self);
             return Err(e);
         }
@@ -3126,8 +3126,8 @@ impl Ctx {
         let (sm, rest) = (stats, stat_n * 4);
         let ss = (stats as usize + rest) as *mut c_void;
         let sp = (stats as usize + 2 * rest) as *mut c_void;
-        self.dev_zero(dk, b * cap * d * 4)?;
-        self.dev_zero(dv, b * cap * d * 4)?;
+        self.dev_zero(dk, b * cap * d)?;
+        self.dev_zero(dv, b * cap * d)?;
         let (mut bi, mut ti, mut ci, mut di, mut ni, mut hi) =
             (b as i32, t as i32, cap as i32, d as i32, nh as i32, hd as i32);
         let mut sc = scale;
