@@ -75,6 +75,7 @@ struct Runtime {
     mod_load: FnModLoad,
     mod_func: FnModFunc,
     launch: FnLaunch,
+    mem_info: Option<unsafe extern "C" fn(*mut usize, *mut usize) -> HipError>,
 }
 
 struct Rtc {
@@ -156,6 +157,7 @@ struct Ctx {
     kernels: RefCell<HashMap<&'static str, Function>>,
     wcache: RefCell<HashMap<(usize, usize), (u64, *mut c_void)>>,
     wbytes: std::cell::Cell<usize>,
+    wc_limit: usize,
     free: RefCell<Vec<(*mut c_void, usize)>>,
     name: String,
     arch: String,
@@ -291,8 +293,10 @@ impl Ctx {
                     mod_load: sym!(lib, "hipModuleLoadData", FnModLoad),
                     mod_func: sym!(lib, "hipModuleGetFunction", FnModFunc),
                     launch: sym!(lib, "hipModuleLaunchKernel", FnLaunch),
+                    mem_info: lib.symbol("hipMemGetInfo").map(|p| std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut usize, *mut usize) -> HipError>(p)),
                 }
             };
+            let mem_info = rt.mem_info;
             let rtc = unsafe {
                 Rtc {
                     create: sym!(rtc_lib, "hiprtcCreateProgram", FnCreate),
@@ -377,6 +381,27 @@ impl Ctx {
                     kernels: RefCell::new(HashMap::new()),
                     wcache: RefCell::new(HashMap::new()),
                     wbytes: std::cell::Cell::new(0),
+                    wc_limit: {
+                        let env_mb = std::env::var("MFO_HIP_WCACHE_MB")
+                            .ok()
+                            .and_then(|v| v.parse::<usize>().ok());
+                        match env_mb {
+                            Some(mb) => mb.saturating_mul(1024 * 1024),
+                            None => {
+                                let mut free = 0usize;
+                                let mut total = 0usize;
+                                let ok = match mem_info {
+                                    Some(f) => f(&mut free, &mut total) == HIP_OK && total > 0,
+                                    None => false,
+                                };
+                                if ok {
+                                    (free as f64 * 0.8) as usize
+                                } else {
+                                    512 * 1024 * 1024
+                                }
+                            }
+                        }
+                    },
                     free: RefCell::new(Vec::new()),
                     name,
                     arch,
@@ -414,7 +439,7 @@ impl Ctx {
             }
         }
         let bytes = w.len() * 4;
-        if self.wbytes.get() + bytes > 512 * 1024 * 1024 {
+        if self.wbytes.get() + bytes > self.wc_limit {
             let mut m = self.wcache.borrow_mut();
             for (_, (_, b)) in m.drain() {
                 let _ = (self.rt.free)(b);
