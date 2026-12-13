@@ -235,6 +235,7 @@ pub fn run() -> Result<()> {
         println!("  11) 当前默认配置");
         println!("  12) 导出 GGUF（llama 架构）");
         println!("  13) 懒人模式（文件夹 -> 自动提取 -> BPE -> 分词）");
+        println!("  14) 启动 aggregator（分层集群，32 master 用）");
         println!("   0) 退出");
         let choice = match prompt("请选择", "0") {
             Ok(v) => v,
@@ -306,6 +307,7 @@ pub fn run() -> Result<()> {
             }
             "12" => menu_gguf(&mut cfg),
             "13" => menu_lazy(&mut cfg),
+            "14" => menu_aggregator(&mut cfg),
             "0" => {
                 cfg.save()?;
                 println!("已保存配置到 {CFG_PATH}，再见。");
@@ -599,6 +601,7 @@ fn menu_serve(cfg: &mut Cfg) -> Result<()> {
         wait_workers,
         wait_secs,
         device,
+        max_workers: 16_384,
     };
     cfg.set("data", data.to_string_lossy().to_string());
     cfg.set("device", device_s);
@@ -610,6 +613,29 @@ fn menu_serve(cfg: &mut Cfg) -> Result<()> {
     cfg.set("lanes", lanes.to_string());
     cfg.set("bind", bind);
     serve(&opts)
+}
+
+fn menu_aggregator(_cfg: &mut Cfg) -> Result<()> {
+    println!("\n-- 分层集群 aggregator（root master 的下级聚合节点） --");
+    println!("每台 aggregator 可接最多 512 个 worker；32 台即可承载 16384 workers");
+    let root = prompt("root master 地址", "127.0.0.1:7878")?;
+    let bind = prompt("本机监听地址", "0.0.0.0:8878")?;
+    let id = prompt("aggregator 名称", "agg-1")?;
+    let max_workers = prompt_usize("本机最多 worker 数", 512)?;
+    let lanes = prompt_usize("本地计算线程", 2)?;
+    let token = prompt("集群 token", "")?;
+    let device_s = prompt("计算设备 [cpu/gpu:0/auto]", "cpu")?;
+    let opts = crate::aggregator::AggOptions {
+        root,
+        id,
+        token,
+        bind,
+        max_workers,
+        lanes,
+        device: Device::parse(&device_s)?,
+        timeout_ms: 30_000,
+    };
+    crate::aggregator::run(&opts)
 }
 
 fn menu_worker(cfg: &mut Cfg) -> Result<()> {

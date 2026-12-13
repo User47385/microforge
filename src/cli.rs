@@ -198,6 +198,7 @@ pub fn dispatch(cmd: &str, args: &[String]) -> Result<()> {
         "lm-generate" => cmd_lm_generate(args),
         "train-txt" | "text-train" | "txt" => cmd_train_txt(args),
         "serve" | "master" => cmd_serve(args),
+        "aggregator" | "agg" => cmd_aggregator(args),
         "worker" => cmd_worker(args),
         "demo" | "autograd" => {
             autograd::demo();
@@ -318,6 +319,21 @@ fn cmd_inspect(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn cmd_aggregator(args: &[String]) -> Result<()> {
+    let a = ArgMap::parse(args)?;
+    let opts = crate::aggregator::AggOptions {
+        root: a.req("root")?.to_string(),
+        id: a.str_or("id", "agg-1"),
+        token: a.str_or("token", ""),
+        bind: a.str_or("bind", "0.0.0.0:0"),
+        max_workers: a.usize_or("max-workers", 512)?,
+        lanes: a.usize_or("lanes", default_lanes())?,
+        device: parse_device(&a)?,
+        timeout_ms: a.u64_or("timeout-ms", 30_000)?,
+    };
+    crate::aggregator::run(&opts)
+}
+
 fn cmd_serve(args: &[String]) -> Result<()> {
     let a = ArgMap::parse(args)?;
     let data = PathBuf::from(a.req("data")?);
@@ -352,6 +368,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         wait_workers: a.usize_or("wait-workers", 0)?,
         wait_secs: a.u64_or("wait-secs", 30)?,
         device: parse_device(&a)?,
+        max_workers: a.usize_or("max-workers", 16_384)?,
     };
     serve(&opts)
 }

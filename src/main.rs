@@ -39,6 +39,7 @@ mod platform;
 mod stream_encode;
 mod priority;
 mod protocol;
+mod aggregator;
 mod rng;
 mod text_train;
 mod trainer;

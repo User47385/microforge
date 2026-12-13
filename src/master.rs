@@ -62,6 +62,8 @@ pub struct ServeOptions {
     /// Maximum time to wait for `wait_workers`.
     pub wait_secs: u64,
     pub device: Device,
+    /// Hard cap on simultaneously connected workers (default 16384).
+    pub max_workers: usize,
 }
 
 impl ServeOptions {
@@ -93,6 +95,9 @@ impl ServeOptions {
         if self.wait_workers > 0 && self.wait_secs == 0 {
             return Err(Error::msg("wait-workers 启用时 wait-secs 必须大于 0"));
         }
+        if self.max_workers == 0 || self.max_workers > 16_384 {
+            return Err(Error::msg("max-workers 必须在 1..=16384"));
+        }
         Ok(())
     }
 }
@@ -112,6 +117,7 @@ struct Shared {
     events: Sender<Event>,
     token: Option<String>,
     next_key: AtomicU64,
+    max_workers: usize,
 }
 
 enum Event {
@@ -254,6 +260,7 @@ pub fn serve(opts: &ServeOptions) -> Result<()> {
             Some(opts.token.clone())
         },
         next_key: AtomicU64::new(1),
+        max_workers: opts.max_workers,
     });
     {
         let shared = shared.clone();
@@ -917,6 +924,17 @@ fn handle_connection_inner(stream: TcpStream, shared: &Arc<Shared>, peer: &str) 
         .map_err(|e| Error::msg(format!("克隆 socket 失败: {e}")))?;
     {
         let mut map = shared.workers.lock().unwrap();
+        if map.len() >= shared.max_workers {
+            drop(map);
+            let _ = write_frame(
+                &mut writer,
+                &Msg::Reject {
+                    code: 5,
+                    msg: format!("master 已达 max-workers {}", shared.max_workers),
+                },
+            );
+            return Ok(());
+        }
         map.insert(
             key,
             Worker {
