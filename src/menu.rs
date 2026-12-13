@@ -751,6 +751,15 @@ fn menu_lm_train(cfg: &mut Cfg, gpu_only: bool) -> Result<()> {
             }
         }
     }
+    if !gpu_only {
+        let resident = prompt_bool("显存常驻训练（HIP，params/grads/Adam 放显存；建议 CPU 0%）", false)?;
+        if resident {
+            std::env::set_var("MFO_GPU_TRANSFORMER", "1");
+            std::env::set_var("MFO_GPU_SPLIT", "1.0");
+            std::env::set_var("MFO_GPU_RESIDENT", "1");
+            println!("权重: CPU 0% / GPU 100%（显存常驻）");
+        }
+    }
     let mut args = vec![
         "--bpe".into(),
         bpe.clone(),
@@ -789,6 +798,12 @@ fn menu_lm_train(cfg: &mut Cfg, gpu_only: bool) -> Result<()> {
     if gpu_only {
         let dev = prompt_usize("GPU 设备序号（MFO_GPU_DEVICE）", 0)?;
         std::env::set_var("MFO_GPU_DEVICE", dev.to_string());
+        let resident = prompt_bool("显存常驻训练（HIP：params/grads/Adam 放显存）", true)?;
+        if resident {
+            std::env::set_var("MFO_GPU_RESIDENT", "1");
+        } else {
+            std::env::remove_var("MFO_GPU_RESIDENT");
+        }
         crate::cli::setup_gpu_only()?;
     }
     crate::cli::cmd_lm_train(&args)?;
