@@ -2946,7 +2946,17 @@ pub(crate) fn ffn_forward(
         c.release(od, n * d * 4);
         res
     });
-    r.and_then(|x| x.ok()).is_some()
+    match r {
+        Some(Ok(())) => true,
+        Some(Err(e)) => {
+            eprintln!("FFN device 前向内部错误: {e}");
+            false
+        }
+        None => {
+            eprintln!("FFN device 前向: HIP context 不可用");
+            false
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3283,7 +3293,17 @@ pub(crate) fn attention_forward_resident(
         c.release(odb, n * d * 4);
         res
     });
-    r.and_then(|x| x.ok()).is_some()
+    match r {
+        Some(Ok(())) => true,
+        Some(Err(e)) => {
+            eprintln!("attention device 前向内部错误: {e}");
+            false
+        }
+        None => {
+            eprintln!("attention device 前向: HIP context 不可用");
+            false
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
