@@ -832,12 +832,13 @@ impl Ctx {
                         pa: *mut c_void, pb: *mut c_void, pc: *mut c_void, add: bool) -> Option<bool> {
         let blas = self.blas.as_ref()?;
         let (op_a, op_b, lda, ldb, ap, bp) = match kind {
-            // C_row[m,n] = A_row[m,k] * B_row[n,k]^T
-            "gemm_nt" => (1i32, 0i32, k, k, pb, pa),
-            // C_row[m,n] = A_row[m,k] * B_row[k,n]
-            "gemm_nn" => (0i32, 0i32, n, k, pb, pa),
-            // C_row[m,n] = A_row[k,m]^T * B_row[k,n]
-            "gemm_tn" => (0i32, 1i32, n, m, pb, pa),
+            // ROCm 7.x: HIPBLAS_OP_N = 111, HIPBLAS_OP_T = 112.
+            // C_row[m,n] = A_row[m,k] * B_row[n,k]^T  -> op(A)=T, op(B)=N
+            "gemm_nt" => (112i32, 111i32, k, k, pb, pa),
+            // C_row[m,n] = A_row[m,k] * B_row[k,n]   -> op(A)=N, op(B)=N
+            "gemm_nn" => (111i32, 111i32, n, k, pb, pa),
+            // C_row[m,n] = A_row[k,m]^T * B_row[k,n] -> op(A)=N, op(B)=T
+            "gemm_tn" => (111i32, 112i32, n, m, pb, pa),
             _ => return Some(false),
         };
         let alpha = 1.0f32;
