@@ -318,6 +318,20 @@ __device__ __forceinline__ float bmax(float* red, float v) {
     float r = red[0]; __syncthreads(); return r;
 }
 
+__device__ inline float hdot(const float* a, const float* b, int n) {
+    float s = 0.f;
+    int i = 0;
+    if ((n & 3) == 0 && ((((unsigned long)a) | ((unsigned long)b)) & 15ul) == 0) {
+        for (; i + 4 <= n; i += 4) {
+            float4 x = *reinterpret_cast<const float4*>(a + i);
+            float4 y = *reinterpret_cast<const float4*>(b + i);
+            s += x.x * y.x + x.y * y.y + x.z * y.z + x.w * y.w;
+        }
+    }
+    for (; i < n; i++) s += a[i] * b[i];
+    return s;
+}
+
 extern "C" __global__ void attn_fwd(
     const float* q, const float* k, const float* v, float* out,
     int B, int T, int CAP, int D, int NH, int HD, float scale, int pad)
@@ -331,9 +345,8 @@ extern "C" __global__ void attn_fwd(
     float lmax = -1e30f;
     for (int j = tid; j <= row; j += blockDim.x) {
         long kb = (((long)bi * CAP + j) * D) + h * HD;
-        float s = 0.f;
-        for (int kk = 0; kk < HD; kk++) s += q[qb + kk] * k[kb + kk];
-        s *= scale; p[j] = s; lmax = fmaxf(lmax, s);
+        float s = hdot(q + qb, k + kb, HD) * scale;
+        p[j] = s; lmax = fmaxf(lmax, s);
     }
     float mx = bmax(red, lmax);
     float ls = 0.f;
@@ -353,7 +366,7 @@ extern "C" __global__ void attn_fwd(
 
 extern "C" __global__ void attn_bwd_a(
     const float* q, const float* dctx, const float* k, const float* v,
-    float* dq, float* rowmax, float* rowsum, float* rowspdp,
+    float* dq, float* probs, float* dsmat,
     int B, int T, int CAP, int D, int NH, int HD, float scale, int pad)
 {
     (void)pad;
@@ -361,15 +374,15 @@ extern "C" __global__ void attn_bwd_a(
     int row = idx % T, bh = idx / T, bi = bh / NH, h = bh % NH;
     __shared__ float p[2048];
     __shared__ float dpb[2048];
+    __shared__ float dsb[2048];
     __shared__ float red[256];
     long qb = (((long)bi * T + row) * D) + h * HD;
     long ridx = (long)bh * T + row;
     float lmax = -1e30f;
     for (int j = tid; j <= row; j += blockDim.x) {
         long kb = (((long)bi * CAP + j) * D) + h * HD;
-        float s = 0.f;
-        for (int kk = 0; kk < HD; kk++) s += q[qb + kk] * k[kb + kk];
-        s *= scale; p[j] = s; lmax = fmaxf(lmax, s);
+        float s = hdot(q + qb, k + kb, HD) * scale;
+        p[j] = s; lmax = fmaxf(lmax, s);
     }
     float mx = bmax(red, lmax);
     float ls = 0.f;
@@ -377,24 +390,28 @@ extern "C" __global__ void attn_bwd_a(
     float sum = bsum(red, ls);
     float inv = 1.f / sum;
     for (int j = tid; j <= row; j += blockDim.x) p[j] *= inv;
-    rowmax[ridx] = mx; rowsum[ridx] = sum;
     __syncthreads();
     float sp = 0.f;
     for (int j = tid; j <= row; j += blockDim.x) {
         long vb = (((long)bi * CAP + j) * D) + h * HD;
-        float dp = 0.f;
-        for (int kk = 0; kk < HD; kk++) dp += dctx[qb + kk] * v[vb + kk];
+        float dp = hdot(dctx + qb, v + vb, HD);
         dpb[j] = dp; sp += p[j] * dp;
     }
     float spdp = bsum(red, sp);
-    rowspdp[ridx] = spdp;
+    __syncthreads();
+    for (int j = tid; j <= row; j += blockDim.x) {
+        float ds = p[j] * (dpb[j] - spdp) * scale;
+        dsb[j] = ds;
+        long o = (ridx * T) + j;
+        probs[o] = p[j];
+        dsmat[o] = ds;
+    }
     __syncthreads();
     for (int kk = tid; kk < HD; kk += blockDim.x) {
         float acc = 0.f;
         for (int j = 0; j <= row; j++) {
             long kb = (((long)bi * CAP + j) * D) + h * HD;
-            float ds = p[j] * (dpb[j] - spdp) * scale;
-            acc += ds * k[kb + kk];
+            acc += dsb[j] * k[kb + kk];
         }
         dq[qb + kk] = acc;
     }
@@ -402,31 +419,23 @@ extern "C" __global__ void attn_bwd_a(
 
 extern "C" __global__ void attn_bwd_b(
     const float* q, const float* dctx, const float* k, const float* v,
-    float* dk, float* dv, const float* rowmax, const float* rowsum,
-    const float* rowspdp, int B, int T, int CAP, int D, int NH, int HD,
+    float* dk, float* dv, const float* probs, const float* dsmat,
+    int B, int T, int CAP, int D, int NH, int HD,
     float scale, int pad)
 {
     (void)pad;
     int idx = blockIdx.x, tid = threadIdx.x;
     int col = idx % T, bh = idx / T, bi = bh / NH, h = bh % NH;
-    __shared__ float red[256];
     long kb = (((long)bi * CAP + col) * D) + h * HD;
     for (int row = col; row < T; row++) {
         long qb = (((long)bi * T + row) * D) + h * HD;
-        float part = 0.f;
-        for (int kk = tid; kk < HD; kk += blockDim.x) part += q[qb + kk] * k[kb + kk];
-        float score = bsum(red, part) * scale;
-        float dpart = 0.f;
-        for (int kk = tid; kk < HD; kk += blockDim.x) dpart += dctx[qb + kk] * v[kb + kk];
-        float dpsum = bsum(red, dpart);
-        long ridx = (long)bh * T + row;
-        float p = __expf(score - rowmax[ridx]) / rowsum[ridx];
-        float ds = p * (dpsum - rowspdp[ridx]) * scale;
+        long o = (((long)bh * T + row) * T) + col;
+        float p = probs[o];
+        float ds = dsmat[o];
         for (int kk = tid; kk < HD; kk += blockDim.x) {
             dk[kb + kk] += ds * q[qb + kk];
             dv[kb + kk] += p * dctx[qb + kk];
         }
-        __syncthreads();
     }
 }
 
@@ -443,14 +452,18 @@ extern "C" __global__ void ce_bwd(
     float lm = -1e30f;
     for (int j = tid; j < V; j += blockDim.x) lm = fmaxf(lm, r[j]);
     float mx = bmax(red, lm);
-    float ls = 0.f;
-    for (int j = tid; j < V; j += blockDim.x) ls += __expf(r[j] - mx);
-    float sum = bsum(red, ls);
     int tgt = targets[row];
     float tlog = r[tgt];
+    float ls = 0.f;
+    for (int j = tid; j < V; j += blockDim.x) {
+        float e = __expf(r[j] - mx);
+        r[j] = e;
+        ls += e;
+    }
+    float sum = bsum(red, ls);
     losses[row] = mx + __logf(sum) - tlog;
     for (int j = tid; j < V; j += blockDim.x) {
-        float p = __expf(r[j] - mx) / sum;
+        float p = r[j] / sum;
         float onehot = (j == tgt) ? 1.f : 0.f;
         r[j] = (p - onehot) * inv_t;
     }
@@ -3122,7 +3135,8 @@ struct AttnCache {
     dk: *mut c_void,
     dv: *mut c_void,
     dxn1: *mut c_void,
-    stats: *mut c_void,
+    probs: *mut c_void,
+    dsmat: *mut c_void,
 }
 unsafe impl Send for AttnCache {}
 unsafe impl Sync for AttnCache {}
@@ -3153,7 +3167,6 @@ impl Ctx {
                 kv_v: self.alloc_f32(b * cap * d)?,
             });
         }
-        let stat_n = b * nh * t * 3;
         *g = Some(AttnCache {
             b, t, cap, d, nh, hd, layers: v,
             dctx: self.alloc_f32(b * t * d)?,
@@ -3161,7 +3174,8 @@ impl Ctx {
             dk: self.alloc_f32(b * t * d)?,
             dv: self.alloc_f32(b * t * d)?,
             dxn1: self.alloc_f32(b * t * d)?,
-            stats: self.alloc_f32(stat_n)?,
+            probs: self.alloc_f32(b * nh * t * t)?,
+            dsmat: self.alloc_f32(b * nh * t * t)?,
         });
         Ok(())
     }
@@ -3195,13 +3209,10 @@ impl Ctx {
     #[allow(clippy::too_many_arguments)]
     unsafe fn attn_bwd_dev(
         &self, q: *mut c_void, dctx: *mut c_void, k: *mut c_void, v: *mut c_void,
-        dq: *mut c_void, dk: *mut c_void, dv: *mut c_void, stats: *mut c_void,
+        dq: *mut c_void, dk: *mut c_void, dv: *mut c_void,
+        probs: *mut c_void, dsmat: *mut c_void,
         b: usize, t: usize, cap: usize, d: usize, nh: usize, hd: usize, scale: f32,
     ) -> Result<()> {
-        let stat_n = b * nh * t;
-        let (sm, rest) = (stats, stat_n * 4);
-        let ss = (stats as usize + rest) as *mut c_void;
-        let sp = (stats as usize + 2 * rest) as *mut c_void;
         self.dev_zero_async(dk, b * cap * d)?;
         self.dev_zero_async(dv, b * cap * d)?;
         let (mut bi, mut ti, mut ci, mut di, mut ni, mut hi) =
@@ -3209,16 +3220,15 @@ impl Ctx {
         let mut sc = scale;
         let mut pad = 0i32;
         let mut qp = q; let mut dp = dctx; let mut kp = k; let mut vp = v;
-        let mut dqp = dq; let mut smp = sm; let mut ssp = ss; let mut spp = sp;
-        let mut args_a: [*mut c_void; 16] = [
+        let mut dqp = dq; let mut prp = probs; let mut dsp = dsmat;
+        let mut args_a: [*mut c_void; 15] = [
             &mut qp as *mut *mut c_void as *mut c_void,
             &mut dp as *mut *mut c_void as *mut c_void,
             &mut kp as *mut *mut c_void as *mut c_void,
             &mut vp as *mut *mut c_void as *mut c_void,
             &mut dqp as *mut *mut c_void as *mut c_void,
-            &mut smp as *mut *mut c_void as *mut c_void,
-            &mut ssp as *mut *mut c_void as *mut c_void,
-            &mut spp as *mut *mut c_void as *mut c_void,
+            &mut prp as *mut *mut c_void as *mut c_void,
+            &mut dsp as *mut *mut c_void as *mut c_void,
             &mut bi as *mut i32 as *mut c_void,
             &mut ti as *mut i32 as *mut c_void,
             &mut ci as *mut i32 as *mut c_void,
@@ -3233,16 +3243,15 @@ impl Ctx {
         }
         self.launch_raw("attn_bwd_a", &mut args_a, (b * t * nh) as u32, 256)?;
         let mut dkp = dk; let mut dvp = dv;
-        let mut args_b: [*mut c_void; 17] = [
+        let mut args_b: [*mut c_void; 16] = [
             &mut qp as *mut *mut c_void as *mut c_void,
             &mut dp as *mut *mut c_void as *mut c_void,
             &mut kp as *mut *mut c_void as *mut c_void,
             &mut vp as *mut *mut c_void as *mut c_void,
             &mut dkp as *mut *mut c_void as *mut c_void,
             &mut dvp as *mut *mut c_void as *mut c_void,
-            &mut smp as *mut *mut c_void as *mut c_void,
-            &mut ssp as *mut *mut c_void as *mut c_void,
-            &mut spp as *mut *mut c_void as *mut c_void,
+            &mut prp as *mut *mut c_void as *mut c_void,
+            &mut dsp as *mut *mut c_void as *mut c_void,
             &mut bi as *mut i32 as *mut c_void,
             &mut ti as *mut i32 as *mut c_void,
             &mut ci as *mut i32 as *mut c_void,
@@ -3404,7 +3413,7 @@ pub(crate) fn attention_backward_resident(
             let scale = 1.0f32 / (hd as f32).sqrt();
             c.attn_bwd_dev(
                 lay.q, cc.dctx, lay.kv_k, lay.kv_v,
-                cc.dq, cc.dk, cc.dv, cc.stats, b, t, cap, d, nh, hd, scale,
+                cc.dq, cc.dk, cc.dv, cc.probs, cc.dsmat, b, t, cap, d, nh, hd, scale,
             )?;
             c.rope_dev(cc.dq, cc.dk, cob, sib, n, t, nh, hd / 2, d, true)?;
             // dWq/dWk/dWv
