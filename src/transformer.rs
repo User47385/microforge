@@ -2788,6 +2788,40 @@ fn layer_forward_batch(
         (inb, &mut outb[..n * d])
     };
 
+    let attn_required = pos_start == 0 && cap == t;
+    #[cfg(feature = "gpu")]
+    let attn_resident = attn_required && crate::gpu::hip::resident_ready();
+    #[cfg(not(feature = "gpu"))]
+    let attn_resident = false;
+    #[cfg(feature = "gpu")]
+    if attn_resident {
+        if crate::gpu::hip::attention_forward_resident(
+            l,
+            cfg.n_layers,
+            in_block,
+            &mut ws.xmid[l * n * d..(l + 1) * n * d],
+            &ws.cos,
+            &ws.sin,
+            n,
+            d,
+            nh,
+            hd,
+            b,
+            t,
+            cap,
+            &p[o.wq..o.wq + d * d],
+            &p[o.wk..o.wk + d * d],
+            &p[o.wv..o.wv + d * d],
+            &p[o.wo..o.wo + d * d],
+            &p[o.n1..o.n1 + d],
+        ) {
+            // attention activations now live in VRAM; FFN path follows.
+        } else {
+            eprintln!("显存常驻: attention device 前向失败");
+            std::process::exit(2);
+        }
+    }
+    if !attn_resident {
     let t_qkv = std::time::Instant::now();
     // --- attention RMSNorm -> q/k/v (norm fused into the projections) ---
     linear_fwd3_norm(
@@ -2894,10 +2928,11 @@ fn layer_forward_batch(
     if std::env::var_os("MFO_TIME").is_some() {
         eprintln!("[time] F{l} wo {:?}", t_wo.elapsed());
     }
+    }
     let xmid_l = &ws.xmid[l * n * d..(l + 1) * n * d];
     let t_ffn = std::time::Instant::now();
     #[cfg(feature = "gpu")]
-    let ffn_resident = crate::gpu::hip::resident_ready();
+    let ffn_resident = pos_start == 0 && cap == t && crate::gpu::hip::resident_ready();
     #[cfg(not(feature = "gpu"))]
     let ffn_resident = false;
     #[cfg(feature = "gpu")]
@@ -3260,6 +3295,47 @@ fn layer_backward_batch(
         eprintln!("[time] L{l} ffn {:?}", t_ffn.elapsed());
     }
     let t_attn = std::time::Instant::now();
+    let mut attn_done = false;
+    #[cfg(feature = "gpu")]
+    if crate::gpu::hip::resident_ready() && cap == t {
+        let (_g_head, g_tail) = g.split_at_mut(o.n1);
+        let (g_dn1, rest) = g_tail.split_at_mut(d);
+        let (gwq, rest) = rest.split_at_mut(d * d);
+        let (gwk, rest) = rest.split_at_mut(d * d);
+        let (gwv, rest) = rest.split_at_mut(d * d);
+        let (gwo, _) = rest.split_at_mut(d * d);
+        attn_done = crate::gpu::hip::attention_backward_resident(
+            l,
+            cfg.n_layers,
+            &ws.d_xmid,
+            &mut ws.dcur,
+            g_dn1,
+            &ws.cos,
+            &ws.sin,
+            n,
+            d,
+            nh,
+            hd,
+            b,
+            t,
+            cap,
+            x_in,
+            &p[o.n1..o.n1 + d],
+            &p[o.wq..o.wq + d * d],
+            &p[o.wk..o.wk + d * d],
+            &p[o.wv..o.wv + d * d],
+            &p[o.wo..o.wo + d * d],
+            gwq,
+            gwk,
+            gwv,
+            gwo,
+        );
+        if !attn_done {
+            eprintln!("显存常驻: attention device 反向失败");
+            std::process::exit(2);
+        }
+    }
+    if !attn_done {
     // ---- attention branch ------------------------------------------------
     // grad Wo[i, j] += sum_t d_xmid[t, i] * ctx[t, j]
     // d_ctx[t, j]     = sum_i d_xmid[t, i] * Wo[i, j]
@@ -3393,6 +3469,7 @@ fn layer_backward_batch(
             d,
             d,
         );
+    }
     }
     if std::env::var_os("MFO_TIME").is_some() {
         eprintln!("[time] L{l} attn {:?}", t_attn.elapsed());

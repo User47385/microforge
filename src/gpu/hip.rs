@@ -21,6 +21,7 @@ const HIP_OK: HipError = 0;
 const RTC_OK: RtcResult = 0;
 const MEMCPY_H2D: i32 = 1;
 const MEMCPY_D2H: i32 = 2;
+const MEMCPY_D2D: i32 = 3;
 type Module = *mut c_void;
 type Function = *mut c_void;
 type RtcProgram = *mut c_void;
@@ -381,6 +382,34 @@ extern "C" __global__ void silu_bwd_k(
         float silu = g * sig;
         da[i] = dh[i] * up[i] * sig * (1.f + g * (1.f - sig));
         dup[i] = dh[i] * silu;
+    }
+}
+
+extern "C" __global__ void rope_k(
+    float* q, float* k, const float* cosv, const float* sinv,
+    int rows, int T, int NH, int HALF, int D, int backward, int pad)
+{
+    (void)pad;
+    long total = (long)rows * NH * HALF;
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    long stride = (long)gridDim.x * blockDim.x;
+    for (; idx < total; idx += stride) {
+        long row = idx / (NH * HALF);
+        long rem = idx % (NH * HALF);
+        int h = (int)(rem / HALF);
+        int i = (int)(rem % HALF);
+        int r = (int)(row % T);
+        float c = cosv[(long)r * HALF + i];
+        float s = sinv[(long)r * HALF + i];
+        if (backward) s = -s;
+        int hd = 2 * HALF;
+        long base = row * D + (long)h * hd + (long)i * 2;
+        float q0 = q[base], q1 = q[base + 1];
+        q[base] = q0 * c - q1 * s;
+        q[base + 1] = q0 * s + q1 * c;
+        float k0 = k[base], k1 = k[base + 1];
+        k[base] = k0 * c - k1 * s;
+        k[base + 1] = k0 * s + k1 * c;
     }
 }
 
@@ -2798,7 +2827,7 @@ pub(crate) fn ffn_backward(
         let res = (|| {
             c.up(dd, dcur)?;
             c.gemm_dev3("gemm_tn", d, f, n, dd, lay.h, g2d, true)?; // dW2
-            c.gemm_dev3("gemm_nt", n, f, d, dd, w2d, cc.dffn, false)?; // dffn
+            c.gemm_dev3("gemm_nn", n, f, d, dd, w2d, cc.dffn, false)?; // dffn
             let total = n * f;
             let mut gp = lay.gate;
             let mut up2 = lay.up;
@@ -2818,8 +2847,8 @@ pub(crate) fn ffn_backward(
             c.sync()?;
             c.gemm_dev3("gemm_tn", f, d, n, cc.dgate, lay.xn2, g1d, true)?; // dW1
             c.gemm_dev3("gemm_tn", f, d, n, cc.dup, lay.xn2, g3d, true)?; // dW3
-            c.gemm_dev3("gemm_nt", n, d, f, cc.dgate, w1d, cc.tmp, false)?;
-            c.gemm_dev3("gemm_nt", n, d, f, cc.dup, w3d, cc.tmp, true)?;
+            c.gemm_dev3("gemm_nn", n, d, f, cc.dgate, w1d, cc.tmp, false)?;
+            c.gemm_dev3("gemm_nn", n, d, f, cc.dup, w3d, cc.tmp, true)?;
             let mut dxn2 = vec![0.0f32; n * d];
             c.down(cc.tmp, &mut dxn2)?;
             crate::transformer::rmsnorm_bwd_batch(xmid, gamma, &dxn2, dxmid, dgamma, n, d);
@@ -2829,6 +2858,328 @@ pub(crate) fn ffn_backward(
             Ok(())
         })();
         c.release(dd, n * d * 4);
+        res
+    });
+    r.and_then(|x| x.ok()).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// Device-resident attention activations (q/k/v/ctx stay in VRAM).
+// ---------------------------------------------------------------------------
+
+struct AttnBufs {
+    xn1: *mut c_void,
+    q: *mut c_void,
+    ctx: *mut c_void,
+    kv_k: *mut c_void,
+    kv_v: *mut c_void,
+}
+unsafe impl Send for AttnBufs {}
+unsafe impl Sync for AttnBufs {}
+
+struct AttnCache {
+    b: usize,
+    t: usize,
+    cap: usize,
+    d: usize,
+    nh: usize,
+    hd: usize,
+    layers: Vec<AttnBufs>,
+    dctx: *mut c_void,
+    dq: *mut c_void,
+    dk: *mut c_void,
+    dv: *mut c_void,
+    dxn1: *mut c_void,
+    stats: *mut c_void,
+}
+unsafe impl Send for AttnCache {}
+unsafe impl Sync for AttnCache {}
+
+static ATTN_CACHE: OnceLock<Mutex<Option<AttnCache>>> = OnceLock::new();
+fn attn_cache() -> &'static Mutex<Option<AttnCache>> {
+    ATTN_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+impl Ctx {
+    unsafe fn ensure_attn(
+        &self, layers: usize, b: usize, t: usize, cap: usize,
+        d: usize, nh: usize, hd: usize,
+    ) -> Result<()> {
+        let mut g = attn_cache().lock().unwrap();
+        let need = match g.as_ref() {
+            Some(c) if c.b == b && c.t == t && c.cap == cap && c.d == d && c.nh == nh && c.hd == hd && c.layers.len() == layers => false,
+            _ => true,
+        };
+        if !need { return Ok(()); }
+        let mut v = Vec::with_capacity(layers);
+        for _ in 0..layers {
+            v.push(AttnBufs {
+                xn1: self.alloc_f32(b * t * d)?,
+                q: self.alloc_f32(b * t * d)?,
+                ctx: self.alloc_f32(b * t * d)?,
+                kv_k: self.alloc_f32(b * cap * d)?,
+                kv_v: self.alloc_f32(b * cap * d)?,
+            });
+        }
+        let stat_n = b * nh * t * 3;
+        *g = Some(AttnCache {
+            b, t, cap, d, nh, hd, layers: v,
+            dctx: self.alloc_f32(b * t * d)?,
+            dq: self.alloc_f32(b * t * d)?,
+            dk: self.alloc_f32(b * t * d)?,
+            dv: self.alloc_f32(b * t * d)?,
+            dxn1: self.alloc_f32(b * t * d)?,
+            stats: self.alloc_f32(stat_n)?,
+        });
+        Ok(())
+    }
+
+    unsafe fn attn_fwd_dev(
+        &self, q: *mut c_void, k: *mut c_void, v: *mut c_void, out: *mut c_void,
+        b: usize, t: usize, cap: usize, d: usize, nh: usize, hd: usize, scale: f32,
+    ) -> Result<()> {
+        let (mut bi, mut ti, mut ci, mut di, mut ni, mut hi) =
+            (b as i32, t as i32, cap as i32, d as i32, nh as i32, hd as i32);
+        let mut sc = scale;
+        let mut pad = 0i32;
+        let mut qp = q; let mut kp = k; let mut vp = v; let mut op = out;
+        let mut args: [*mut c_void; 12] = [
+            &mut qp as *mut *mut c_void as *mut c_void,
+            &mut kp as *mut *mut c_void as *mut c_void,
+            &mut vp as *mut *mut c_void as *mut c_void,
+            &mut op as *mut *mut c_void as *mut c_void,
+            &mut bi as *mut i32 as *mut c_void,
+            &mut ti as *mut i32 as *mut c_void,
+            &mut ci as *mut i32 as *mut c_void,
+            &mut di as *mut i32 as *mut c_void,
+            &mut ni as *mut i32 as *mut c_void,
+            &mut hi as *mut i32 as *mut c_void,
+            &mut sc as *mut f32 as *mut c_void,
+            &mut pad as *mut i32 as *mut c_void,
+        ];
+        self.launch_raw("attn_fwd", &mut args, (b * t * nh) as u32, 256)?;
+        self.sync()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn attn_bwd_dev(
+        &self, q: *mut c_void, dctx: *mut c_void, k: *mut c_void, v: *mut c_void,
+        dq: *mut c_void, dk: *mut c_void, dv: *mut c_void, stats: *mut c_void,
+        b: usize, t: usize, cap: usize, d: usize, nh: usize, hd: usize, scale: f32,
+    ) -> Result<()> {
+        let stat_n = b * nh * t;
+        let (sm, rest) = (stats, stat_n * 4);
+        let ss = (stats as usize + rest) as *mut c_void;
+        let sp = (stats as usize + 2 * rest) as *mut c_void;
+        let (mut bi, mut ti, mut ci, mut di, mut ni, mut hi) =
+            (b as i32, t as i32, cap as i32, d as i32, nh as i32, hd as i32);
+        let mut sc = scale;
+        let mut pad = 0i32;
+        let mut qp = q; let mut dp = dctx; let mut kp = k; let mut vp = v;
+        let mut dqp = dq; let mut smp = sm; let mut ssp = ss; let mut spp = sp;
+        let mut args_a: [*mut c_void; 16] = [
+            &mut qp as *mut *mut c_void as *mut c_void,
+            &mut dp as *mut *mut c_void as *mut c_void,
+            &mut kp as *mut *mut c_void as *mut c_void,
+            &mut vp as *mut *mut c_void as *mut c_void,
+            &mut dqp as *mut *mut c_void as *mut c_void,
+            &mut smp as *mut *mut c_void as *mut c_void,
+            &mut ssp as *mut *mut c_void as *mut c_void,
+            &mut spp as *mut *mut c_void as *mut c_void,
+            &mut bi as *mut i32 as *mut c_void,
+            &mut ti as *mut i32 as *mut c_void,
+            &mut ci as *mut i32 as *mut c_void,
+            &mut di as *mut i32 as *mut c_void,
+            &mut ni as *mut i32 as *mut c_void,
+            &mut hi as *mut i32 as *mut c_void,
+            &mut sc as *mut f32 as *mut c_void,
+            &mut pad as *mut i32 as *mut c_void,
+        ];
+        self.launch_raw("attn_bwd_a", &mut args_a, (b * t * nh) as u32, 256)?;
+        let mut dkp = dk; let mut dvp = dv;
+        let mut args_b: [*mut c_void; 17] = [
+            &mut qp as *mut *mut c_void as *mut c_void,
+            &mut dp as *mut *mut c_void as *mut c_void,
+            &mut kp as *mut *mut c_void as *mut c_void,
+            &mut vp as *mut *mut c_void as *mut c_void,
+            &mut dkp as *mut *mut c_void as *mut c_void,
+            &mut dvp as *mut *mut c_void as *mut c_void,
+            &mut smp as *mut *mut c_void as *mut c_void,
+            &mut ssp as *mut *mut c_void as *mut c_void,
+            &mut spp as *mut *mut c_void as *mut c_void,
+            &mut bi as *mut i32 as *mut c_void,
+            &mut ti as *mut i32 as *mut c_void,
+            &mut ci as *mut i32 as *mut c_void,
+            &mut di as *mut i32 as *mut c_void,
+            &mut ni as *mut i32 as *mut c_void,
+            &mut hi as *mut i32 as *mut c_void,
+            &mut sc as *mut f32 as *mut c_void,
+            &mut pad as *mut i32 as *mut c_void,
+        ];
+        self.launch_raw("attn_bwd_b", &mut args_b, (b * t * nh) as u32, 256)?;
+        self.sync()
+    }
+
+    unsafe fn rope_dev(
+        &self, q: *mut c_void, k: *mut c_void, cosv: *mut c_void, sinv: *mut c_void,
+        rows: usize, t: usize, nh: usize, half: usize, d: usize, backward: bool,
+    ) -> Result<()> {
+        let (mut r, mut tt, mut n, mut hf, mut dd, mut bw, mut pad) =
+            (rows as i32, t as i32, nh as i32, half as i32, d as i32, backward as i32, 0i32);
+        let mut qp = q; let mut kp = k; let mut cp = cosv; let mut spp = sinv;
+        let mut args: [*mut c_void; 11] = [
+            &mut qp as *mut *mut c_void as *mut c_void,
+            &mut kp as *mut *mut c_void as *mut c_void,
+            &mut cp as *mut *mut c_void as *mut c_void,
+            &mut spp as *mut *mut c_void as *mut c_void,
+            &mut r as *mut i32 as *mut c_void,
+            &mut tt as *mut i32 as *mut c_void,
+            &mut n as *mut i32 as *mut c_void,
+            &mut hf as *mut i32 as *mut c_void,
+            &mut dd as *mut i32 as *mut c_void,
+            &mut bw as *mut i32 as *mut c_void,
+            &mut pad as *mut i32 as *mut c_void,
+        ];
+        let grid = (((rows * nh * half) as u64 + 255) / 256).min(65535) as u32;
+        self.launch_raw("rope_k", &mut args, grid, 256)?;
+        self.sync()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attention_forward_resident(
+    l: usize, layers: usize, x_in: &[f32], out_xmid: &mut [f32], cos: &[f32], sin: &[f32],
+    n: usize, d: usize, nh: usize, hd: usize, b: usize, t: usize, cap: usize,
+    wq: &[f32], wk: &[f32], wv: &[f32], wo: &[f32], gamma1: &[f32],
+) -> bool {
+    if !resident_ready() || !enabled() || cap != t {
+        return false;
+    }
+    let (Some(qd), Some(kd), Some(vd), Some(od)) = (
+        resident_weight_ptr(wq), resident_weight_ptr(wk),
+        resident_weight_ptr(wv), resident_weight_ptr(wo),
+    ) else { return false; };
+    let r = with_ctx(|c| unsafe {
+        c.ensure_attn(layers, b, t, cap, d, nh, hd)?;
+        let cache = attn_cache().lock().unwrap();
+        let cc = cache.as_ref().ok_or_else(|| Error::msg("attention cache 未初始化"))?;
+        let lay = &cc.layers[l];
+        let xd = c.buffer(n * d * 4)?;
+        let gd = c.buffer(d * 4)?;
+        let kt = c.buffer(n * d * 4)?;
+        let vt = c.buffer(n * d * 4)?;
+        let cob = c.buffer(t * (hd / 2) * 4)?;
+        let sib = c.buffer(t * (hd / 2) * 4)?;
+        let odb = c.buffer(n * d * 4)?;
+        let res = (|| {
+            c.up(xd, x_in)?;
+            c.up(gd, gamma1)?;
+            c.up(cob, cos)?;
+            c.up(sib, sin)?;
+            let mut rows = n as i32;
+            let mut dd = d as i32;
+            let mut eps = 1e-6f32;
+            let mut pad = 0i32;
+            let mut xp = xd; let mut gp = gd; let mut op = lay.xn1;
+            let mut args: [*mut c_void; 7] = [
+                &mut xp as *mut *mut c_void as *mut c_void,
+                &mut gp as *mut *mut c_void as *mut c_void,
+                &mut op as *mut *mut c_void as *mut c_void,
+                &mut rows as *mut i32 as *mut c_void,
+                &mut dd as *mut i32 as *mut c_void,
+                &mut eps as *mut f32 as *mut c_void,
+                &mut pad as *mut i32 as *mut c_void,
+            ];
+            c.launch_raw("rmsnorm_fwd_k", &mut args, n as u32, 128)?;
+            c.sync()?;
+            c.gemm_dev3("gemm_nt", n, d, d, lay.xn1, qd, lay.q, false)?;
+            c.gemm_dev3("gemm_nt", n, d, d, lay.xn1, kd, kt, false)?;
+            c.gemm_dev3("gemm_nt", n, d, d, lay.xn1, vd, vt, false)?;
+            c.rope_dev(lay.q, kt, cob, sib, n, t, nh, hd / 2, d, false)?;
+            // copy post-RoPE K and V into the layer cache (cap == t)
+            let e = (c.rt.memcpy)(lay.kv_k, kt, n * d * 4, MEMCPY_D2D);
+            if e != HIP_OK { return Err(Error::msg("KV K D2D 失败")); }
+            let e = (c.rt.memcpy)(lay.kv_v, vt, n * d * 4, MEMCPY_D2D);
+            if e != HIP_OK { return Err(Error::msg("KV V D2D 失败")); }
+            let scale = 1.0f32 / (hd as f32).sqrt();
+            c.attn_fwd_dev(lay.q, lay.kv_k, lay.kv_v, lay.ctx, b, t, cap, d, nh, hd, scale)?;
+            c.up(odb, x_in)?;
+            c.gemm_dev3("gemm_nt", n, d, d, lay.ctx, od, odb, true)?;
+            c.down(odb, out_xmid)?;
+            Ok(())
+        })();
+        c.release(xd, n * d * 4);
+        c.release(gd, d * 4);
+        c.release(kt, n * d * 4);
+        c.release(vt, n * d * 4);
+        c.release(cob, t * (hd / 2) * 4);
+        c.release(sib, t * (hd / 2) * 4);
+        c.release(odb, n * d * 4);
+        res
+    });
+    r.and_then(|x| x.ok()).is_some()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attention_backward_resident(
+    l: usize, layers: usize, d_xmid: &[f32], dx_in: &mut [f32], dgamma1: &mut [f32],
+    cos: &[f32], sin: &[f32], n: usize, d: usize, nh: usize, hd: usize,
+    b: usize, t: usize, cap: usize, x_in: &[f32], gamma1: &[f32],
+    wq: &[f32], wk: &[f32], wv: &[f32], wo: &[f32],
+    gwq: &mut [f32], gwk: &mut [f32], gwv: &mut [f32], gwo: &mut [f32],
+) -> bool {
+    if !resident_ready() || !enabled() || cap != t {
+        return false;
+    }
+    let (Some(qd), Some(kd), Some(vd), Some(od)) = (
+        resident_weight_ptr(wq), resident_weight_ptr(wk),
+        resident_weight_ptr(wv), resident_weight_ptr(wo),
+    ) else { return false; };
+    let (Some(gqd), Some(gkd), Some(gvd), Some(god)) = (
+        resident_grad_ptr(gwq), resident_grad_ptr(gwk),
+        resident_grad_ptr(gwv), resident_grad_ptr(gwo),
+    ) else { return false; };
+    let r = with_ctx(|c| unsafe {
+        c.ensure_attn(layers, b, t, cap, d, nh, hd)?;
+        let cache = attn_cache().lock().unwrap();
+        let cc = cache.as_ref().ok_or_else(|| Error::msg("attention cache 未初始化"))?;
+        let lay = &cc.layers[l];
+        let dd = c.buffer(n * d * 4)?;
+        let cob = c.buffer(t * (hd / 2) * 4)?;
+        let sib = c.buffer(t * (hd / 2) * 4)?;
+        let res = (|| {
+            c.up(dd, d_xmid)?;
+            c.up(cob, cos)?;
+            c.up(sib, sin)?;
+            // dWo = d_xmid^T · ctx
+            c.gemm_dev3("gemm_tn", d, d, n, dd, lay.ctx, god, true)?;
+            // d_ctx = d_xmid · Wo^T
+            c.gemm_dev3("gemm_nn", n, d, d, dd, od, cc.dctx, false)?;
+            let scale = 1.0f32 / (hd as f32).sqrt();
+            c.attn_bwd_dev(
+                lay.q, cc.dctx, lay.kv_k, lay.kv_v,
+                cc.dq, cc.dk, cc.dv, cc.stats, b, t, cap, d, nh, hd, scale,
+            )?;
+            c.rope_dev(cc.dq, cc.dk, cob, sib, n, t, nh, hd / 2, d, true)?;
+            // dWq/dWk/dWv
+            c.gemm_dev3("gemm_tn", d, d, n, cc.dq, lay.xn1, gqd, true)?;
+            c.gemm_dev3("gemm_tn", d, d, n, cc.dk, lay.xn1, gkd, true)?;
+            c.gemm_dev3("gemm_tn", d, d, n, cc.dv, lay.xn1, gvd, true)?;
+            // d_xn1 = dq·Wq^T + dk·Wk^T + dv·Wv^T
+            c.gemm_dev3("gemm_nn", n, d, d, cc.dq, qd, cc.dxn1, false)?;
+            c.gemm_dev3("gemm_nn", n, d, d, cc.dk, kd, cc.dxn1, true)?;
+            c.gemm_dev3("gemm_nn", n, d, d, cc.dv, vd, cc.dxn1, true)?;
+            let mut dxn1 = vec![0.0f32; n * d];
+            c.down(cc.dxn1, &mut dxn1)?;
+            crate::transformer::rmsnorm_bwd_batch(x_in, gamma1, &dxn1, dx_in, dgamma1, n, d);
+            for i in 0..n * d {
+                dx_in[i] += d_xmid[i];
+            }
+            Ok(())
+        })();
+        c.release(dd, n * d * 4);
+        c.release(cob, t * (hd / 2) * 4);
+        c.release(sib, t * (hd / 2) * 4);
         res
     });
     r.and_then(|x| x.ok()).is_some()
