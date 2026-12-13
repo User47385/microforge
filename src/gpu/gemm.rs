@@ -1535,6 +1535,11 @@ pub(crate) fn attention_fwd(
 ) -> bool {
     if !crate::gpu::backend::opencl_active() { return false; }
     if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[gpu] attention_fwd start"); }
+    if std::env::var("MFO_GPU_ATTN").map(|v| v != "0").unwrap_or(true)
+        && crate::gpu::hip::attention_fwd(q, out, k, v, b, t, cap, d, nh, hd, scale)
+    {
+        return true;
+    }
     // Fused attention kernels are opt-in: the atomics-based backward hangs
     // some older AMD drivers (GPU reset), so GEMM-only offload is the default.
     if std::env::var_os("MFO_GPU_ATTN").is_none() {
@@ -1580,6 +1585,13 @@ pub(crate) fn attention_bwd(
 ) -> bool {
     if !crate::gpu::backend::opencl_active() { return false; }
     if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[gpu] attention_bwd start"); }
+    if std::env::var("MFO_GPU_ATTN").map(|v| v != "0").unwrap_or(true)
+        && crate::gpu::hip::attention_bwd(
+            q, dctx, k, v, dq, dk, dv, b, t, cap, d, nh, hd, scale,
+        )
+    {
+        return true;
+    }
     if std::env::var_os("MFO_GPU_ATTN").is_none() {
         return false;
     }

@@ -186,6 +186,137 @@ extern "C" __global__ void k_adamw(float* p, float* g, float* m, float* v, long 
     }
 }
 
+__device__ __forceinline__ float bsum(float* red, float v) {
+    int t = threadIdx.x;
+    red[t] = v; __syncthreads();
+    for (int st = blockDim.x / 2; st > 0; st >>= 1) {
+        if (t < st) red[t] += red[t + st];
+        __syncthreads();
+    }
+    float r = red[0]; __syncthreads(); return r;
+}
+__device__ __forceinline__ float bmax(float* red, float v) {
+    int t = threadIdx.x;
+    red[t] = v; __syncthreads();
+    for (int st = blockDim.x / 2; st > 0; st >>= 1) {
+        if (t < st) red[t] = fmaxf(red[t], red[t + st]);
+        __syncthreads();
+    }
+    float r = red[0]; __syncthreads(); return r;
+}
+
+extern "C" __global__ void attn_fwd(
+    const float* q, const float* k, const float* v, float* out,
+    int B, int T, int CAP, int D, int NH, int HD, float scale, int pad)
+{
+    (void)pad;
+    int idx = blockIdx.x, tid = threadIdx.x;
+    int row = idx % T, bh = idx / T, bi = bh / NH, h = bh % NH;
+    __shared__ float p[2048];
+    __shared__ float red[256];
+    long qb = (((long)bi * T + row) * D) + h * HD;
+    float lmax = -1e30f;
+    for (int j = tid; j <= row; j += blockDim.x) {
+        long kb = (((long)bi * CAP + j) * D) + h * HD;
+        float s = 0.f;
+        for (int kk = 0; kk < HD; kk++) s += q[qb + kk] * k[kb + kk];
+        s *= scale; p[j] = s; lmax = fmaxf(lmax, s);
+    }
+    float mx = bmax(red, lmax);
+    float ls = 0.f;
+    for (int j = tid; j <= row; j += blockDim.x) { float e = __expf(p[j] - mx); p[j] = e; ls += e; }
+    float inv = 1.f / bsum(red, ls);
+    for (int j = tid; j <= row; j += blockDim.x) p[j] *= inv;
+    __syncthreads();
+    for (int kk = tid; kk < HD; kk += blockDim.x) {
+        float acc = 0.f;
+        for (int j = 0; j <= row; j++) {
+            long vb = (((long)bi * CAP + j) * D) + h * HD;
+            acc += p[j] * v[vb + kk];
+        }
+        out[qb + kk] = acc;
+    }
+}
+
+extern "C" __global__ void attn_bwd_a(
+    const float* q, const float* dctx, const float* k, const float* v,
+    float* dq, float* rowmax, float* rowsum, float* rowspdp,
+    int B, int T, int CAP, int D, int NH, int HD, float scale, int pad)
+{
+    (void)pad;
+    int idx = blockIdx.x, tid = threadIdx.x;
+    int row = idx % T, bh = idx / T, bi = bh / NH, h = bh % NH;
+    __shared__ float p[2048];
+    __shared__ float dpb[2048];
+    __shared__ float red[256];
+    long qb = (((long)bi * T + row) * D) + h * HD;
+    long ridx = (long)bh * T + row;
+    float lmax = -1e30f;
+    for (int j = tid; j <= row; j += blockDim.x) {
+        long kb = (((long)bi * CAP + j) * D) + h * HD;
+        float s = 0.f;
+        for (int kk = 0; kk < HD; kk++) s += q[qb + kk] * k[kb + kk];
+        s *= scale; p[j] = s; lmax = fmaxf(lmax, s);
+    }
+    float mx = bmax(red, lmax);
+    float ls = 0.f;
+    for (int j = tid; j <= row; j += blockDim.x) { float e = __expf(p[j] - mx); p[j] = e; ls += e; }
+    float sum = bsum(red, ls);
+    float inv = 1.f / sum;
+    for (int j = tid; j <= row; j += blockDim.x) p[j] *= inv;
+    rowmax[ridx] = mx; rowsum[ridx] = sum;
+    __syncthreads();
+    float sp = 0.f;
+    for (int j = tid; j <= row; j += blockDim.x) {
+        long vb = (((long)bi * CAP + j) * D) + h * HD;
+        float dp = 0.f;
+        for (int kk = 0; kk < HD; kk++) dp += dctx[qb + kk] * v[vb + kk];
+        dpb[j] = dp; sp += p[j] * dp;
+    }
+    float spdp = bsum(red, sp);
+    rowspdp[ridx] = spdp;
+    __syncthreads();
+    for (int kk = tid; kk < HD; kk += blockDim.x) {
+        float acc = 0.f;
+        for (int j = 0; j <= row; j++) {
+            long kb = (((long)bi * CAP + j) * D) + h * HD;
+            float ds = p[j] * (dpb[j] - spdp);
+            acc += ds * k[kb + kk];
+        }
+        dq[qb + kk] = acc;
+    }
+}
+
+extern "C" __global__ void attn_bwd_b(
+    const float* q, const float* dctx, const float* k, const float* v,
+    float* dk, float* dv, const float* rowmax, const float* rowsum,
+    const float* rowspdp, int B, int T, int CAP, int D, int NH, int HD,
+    float scale, int pad)
+{
+    (void)pad;
+    int idx = blockIdx.x, tid = threadIdx.x;
+    int col = idx % T, bh = idx / T, bi = bh / NH, h = bh % NH;
+    __shared__ float red[256];
+    long kb = (((long)bi * CAP + col) * D) + h * HD;
+    for (int row = col; row < T; row++) {
+        long qb = (((long)bi * T + row) * D) + h * HD;
+        float part = 0.f;
+        for (int kk = tid; kk < HD; kk += blockDim.x) part += q[qb + kk] * k[kb + kk];
+        float score = bsum(red, part) * scale;
+        float dpart = 0.f;
+        for (int kk = tid; kk < HD; kk += blockDim.x) dpart += dctx[qb + kk] * v[kb + kk];
+        float dpsum = bsum(red, dpart);
+        long ridx = (long)bh * T + row;
+        float p = __expf(score - rowmax[ridx]) / rowsum[ridx];
+        float ds = p * (dpsum - rowspdp[ridx]);
+        for (int kk = tid; kk < HD; kk += blockDim.x) {
+            dk[kb + kk] += ds * q[qb + kk];
+            dv[kb + kk] += p * dctx[qb + kk];
+        }
+        __syncthreads();
+    }
+}
+
 "#;
 
 struct Ctx {
@@ -1037,6 +1168,8 @@ fn gpu_check_ctx(ctx: &Ctx) -> std::result::Result<String, String> {
     }
     let resident_msg = resident_selftest(ctx)?;
     out.push_str(&resident_msg);
+    let attn_msg = attention_selftest(ctx)?;
+    out.push_str(&attn_msg);
     // Weight-cache path (used by forward/backward-x in training).
     let (wm, wn, wk) = (512usize, 320usize, 128usize);
     let wa: Vec<f32> = (0..wm * wk).map(|i| ((i * 3 + 1) % 11) as f32 * 0.02 - 0.1).collect();
@@ -1656,4 +1789,337 @@ fn resident_grad_ptr(g: &[f32]) -> Option<*mut c_void> {
     let res = guard.as_ref()?;
     let idx = *res.by_grad.get(&(g.as_ptr() as usize, g.len()))?;
     Some(res.tensors[idx].g)
+}
+
+// ---------------------------------------------------------------------------
+// Causal multi-head attention on HIP (forward + backward).
+// ---------------------------------------------------------------------------
+
+impl Ctx {
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn attention_fwd_host(
+        &self,
+        q: &[f32], k: &[f32], v: &[f32], out: &mut [f32],
+        b: usize, t: usize, cap: usize, d: usize, nh: usize, hd: usize, scale: f32,
+    ) -> Result<()> {
+        if cap > 2048 || t == 0 || t > cap || d != nh * hd {
+            return Err(Error::msg("attention 形状非法"));
+        }
+        let (qb, kb, ob) = (q.len() * 4, k.len() * 4, out.len() * 4);
+        let qp0 = self.buffer(qb)?;
+        let kp0 = self.buffer(kb)?;
+        let vp0 = self.buffer(kb)?;
+        let op0 = self.buffer(ob)?;
+        let cleanup = move |c: &Ctx| {
+            let _ = unsafe { c.release(qp0, qb) };
+            let _ = unsafe { c.release(kp0, kb) };
+            let _ = unsafe { c.release(vp0, kb) };
+            let _ = unsafe { c.release(op0, ob) };
+        };
+        let (mut qp, mut kp, mut vp, mut op) = (qp0, kp0, vp0, op0);
+        let err = (self.rt.memcpy)(qp, q.as_ptr() as *const c_void, qb, MEMCPY_H2D) != HIP_OK
+            || (self.rt.memcpy)(kp, k.as_ptr() as *const c_void, kb, MEMCPY_H2D) != HIP_OK
+            || (self.rt.memcpy)(vp, v.as_ptr() as *const c_void, kb, MEMCPY_H2D) != HIP_OK;
+        if err {
+            cleanup(self);
+            return Err(Error::msg("attention H2D 失败"));
+        }
+        let (mut bi, mut ti, mut ci, mut di, mut ni, mut hi) =
+            (b as i32, t as i32, cap as i32, d as i32, nh as i32, hd as i32);
+        let mut sc = scale;
+        let mut pad = 0i32;
+        let mut args: [*mut c_void; 12] = [
+            &mut qp as *mut *mut c_void as *mut c_void,
+            &mut kp as *mut *mut c_void as *mut c_void,
+            &mut vp as *mut *mut c_void as *mut c_void,
+            &mut op as *mut *mut c_void as *mut c_void,
+            &mut bi as *mut i32 as *mut c_void,
+            &mut ti as *mut i32 as *mut c_void,
+            &mut ci as *mut i32 as *mut c_void,
+            &mut di as *mut i32 as *mut c_void,
+            &mut ni as *mut i32 as *mut c_void,
+            &mut hi as *mut i32 as *mut c_void,
+            &mut sc as *mut f32 as *mut c_void,
+            &mut pad as *mut i32 as *mut c_void,
+        ];
+        let grid = (b * t * nh) as u32;
+        if let Err(e) = self.launch_raw("attn_fwd", &mut args, grid, 256) {
+            cleanup(self);
+            return Err(e);
+        }
+        if let Err(e) = self.sync() {
+            cleanup(self);
+            return Err(e);
+        }
+        let e = (self.rt.memcpy)(out.as_mut_ptr() as *mut c_void, op, ob, MEMCPY_D2H);
+        cleanup(self);
+        if e != HIP_OK {
+            return Err(Error::msg("attention D2H 失败"));
+        }
+        Ok(())
+    }
+}
+pub(crate) fn attention_fwd(
+    q: &[f32], out: &mut [f32], k: &[f32], v: &[f32],
+    b: usize, t: usize, cap: usize, d: usize, nh: usize, hd: usize, scale: f32,
+) -> bool {
+    if !enabled() || !probe_ok() {
+        return false;
+    }
+    with_ctx(|c| unsafe { c.attention_fwd_host(q, k, v, out, b, t, cap, d, nh, hd, scale) })
+        .and_then(|r| r.ok())
+        .is_some()
+}
+
+impl Ctx {
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn attention_bwd_host(
+        &self,
+        q: &[f32], dctx: &[f32], k: &[f32], v: &[f32],
+        dq: &mut [f32], dk: &mut [f32], dv: &mut [f32],
+        b: usize, t: usize, cap: usize, d: usize, nh: usize, hd: usize, scale: f32,
+    ) -> Result<()> {
+        if cap > 2048 || t == 0 || t > cap || d != nh * hd {
+            return Err(Error::msg("attention bwd 形状非法"));
+        }
+        let qb = q.len() * 4;
+        let kvb = k.len() * 4;
+        let db = dctx.len() * 4;
+        let qp0 = self.buffer(qb)?;
+        let kp0 = self.buffer(kvb)?;
+        let vp0 = self.buffer(kvb)?;
+        let dp0 = self.buffer(db)?;
+        let dq0 = self.buffer(db)?;
+        let dk0 = self.buffer(kvb)?;
+        let dv0 = self.buffer(kvb)?;
+        let stat_n = b * nh * t;
+        let sb = stat_n * 4;
+        let sm0 = self.buffer(sb)?;
+        let ss0 = self.buffer(sb)?;
+        let sp0 = self.buffer(sb)?;
+        let cleanup = move |c: &Ctx| {
+            for (p, n) in [
+                (qp0, qb), (kp0, kvb), (vp0, kvb), (dp0, db),
+                (dq0, db), (dk0, kvb), (dv0, kvb),
+                (sm0, sb), (ss0, sb), (sp0, sb),
+            ] {
+                let _ = unsafe { c.release(p, n) };
+            }
+        };
+        let (mut qp, mut kp, mut vp, mut dp) = (qp0, kp0, vp0, dp0);
+        let (mut dqp, mut dkp, mut dvp) = (dq0, dk0, dv0);
+        let (mut sm, mut ss, mut sp) = (sm0, ss0, sp0);
+        let mut err = false;
+        for (dst, src, len) in [
+            (qp, q.as_ptr(), qb),
+            (kp, k.as_ptr(), kvb),
+            (vp, v.as_ptr(), kvb),
+            (dp, dctx.as_ptr(), db),
+        ] {
+            if (self.rt.memcpy)(dst, src as *const c_void, len, MEMCPY_H2D) != HIP_OK {
+                err = true;
+            }
+        }
+        if err {
+            cleanup(self);
+            return Err(Error::msg("attention bwd H2D 失败"));
+        }
+        if let Err(e) = self.dev_zero(dkp, kvb) {
+            cleanup(self);
+            return Err(e);
+        }
+        if let Err(e) = self.dev_zero(dvp, kvb) {
+            cleanup(self);
+            return Err(e);
+        }
+        let (mut bi, mut ti, mut ci, mut di, mut ni, mut hi) =
+            (b as i32, t as i32, cap as i32, d as i32, nh as i32, hd as i32);
+        let mut sc = scale;
+        let mut pad = 0i32;
+        let mut args_a: [*mut c_void; 16] = [
+            &mut qp as *mut *mut c_void as *mut c_void,
+            &mut dp as *mut *mut c_void as *mut c_void,
+            &mut kp as *mut *mut c_void as *mut c_void,
+            &mut vp as *mut *mut c_void as *mut c_void,
+            &mut dqp as *mut *mut c_void as *mut c_void,
+            &mut sm as *mut *mut c_void as *mut c_void,
+            &mut ss as *mut *mut c_void as *mut c_void,
+            &mut sp as *mut *mut c_void as *mut c_void,
+            &mut bi as *mut i32 as *mut c_void,
+            &mut ti as *mut i32 as *mut c_void,
+            &mut ci as *mut i32 as *mut c_void,
+            &mut di as *mut i32 as *mut c_void,
+            &mut ni as *mut i32 as *mut c_void,
+            &mut hi as *mut i32 as *mut c_void,
+            &mut sc as *mut f32 as *mut c_void,
+            &mut pad as *mut i32 as *mut c_void,
+        ];
+        let grid = (b * t * nh) as u32;
+        if let Err(e) = self.launch_raw("attn_bwd_a", &mut args_a, grid, 256) {
+            cleanup(self);
+            return Err(e);
+        }
+        let mut args_b: [*mut c_void; 17] = [
+            &mut qp as *mut *mut c_void as *mut c_void,
+            &mut dp as *mut *mut c_void as *mut c_void,
+            &mut kp as *mut *mut c_void as *mut c_void,
+            &mut vp as *mut *mut c_void as *mut c_void,
+            &mut dkp as *mut *mut c_void as *mut c_void,
+            &mut dvp as *mut *mut c_void as *mut c_void,
+            &mut sm as *mut *mut c_void as *mut c_void,
+            &mut ss as *mut *mut c_void as *mut c_void,
+            &mut sp as *mut *mut c_void as *mut c_void,
+            &mut bi as *mut i32 as *mut c_void,
+            &mut ti as *mut i32 as *mut c_void,
+            &mut ci as *mut i32 as *mut c_void,
+            &mut di as *mut i32 as *mut c_void,
+            &mut ni as *mut i32 as *mut c_void,
+            &mut hi as *mut i32 as *mut c_void,
+            &mut sc as *mut f32 as *mut c_void,
+            &mut pad as *mut i32 as *mut c_void,
+        ];
+        if let Err(e) = self.launch_raw("attn_bwd_b", &mut args_b, grid, 256) {
+            cleanup(self);
+            return Err(e);
+        }
+        if let Err(e) = self.sync() {
+            cleanup(self);
+            return Err(e);
+        }
+        let mut ok = true;
+        if (self.rt.memcpy)(dq.as_mut_ptr() as *mut c_void, dqp, db, MEMCPY_D2H) != HIP_OK
+            || (self.rt.memcpy)(dk.as_mut_ptr() as *mut c_void, dkp, kvb, MEMCPY_D2H) != HIP_OK
+            || (self.rt.memcpy)(dv.as_mut_ptr() as *mut c_void, dvp, kvb, MEMCPY_D2H) != HIP_OK
+        {
+            ok = false;
+        }
+        cleanup(self);
+        if !ok {
+            return Err(Error::msg("attention bwd D2H 失败"));
+        }
+        let _ = (nh, hd);
+        Ok(())
+    }
+}
+
+pub(crate) fn attention_bwd(
+    q: &[f32], dctx: &[f32], k: &[f32], v: &[f32],
+    dq: &mut [f32], dk: &mut [f32], dv: &mut [f32],
+    b: usize, t: usize, cap: usize, d: usize, nh: usize, hd: usize, scale: f32,
+) -> bool {
+    if !enabled() || !probe_ok() {
+        return false;
+    }
+    with_ctx(|c| unsafe {
+        c.attention_bwd_host(q, dctx, k, v, dq, dk, dv, b, t, cap, d, nh, hd, scale)
+    })
+    .and_then(|r| r.ok())
+    .is_some()
+}
+
+fn attention_selftest(ctx: &Ctx) -> std::result::Result<String, String> {
+    let (b, t, cap, d, nh, hd) = (1usize, 8usize, 8usize, 8usize, 2usize, 4usize);
+    let scale = 0.5f32;
+    let mut q = vec![0.0f32; b * t * d];
+    let mut k = vec![0.0f32; b * cap * d];
+    let mut v = vec![0.0f32; b * cap * d];
+    for i in 0..q.len() { q[i] = ((i * 7 + 3) % 13) as f32 * 0.05 - 0.2; }
+    for i in 0..k.len() { k[i] = ((i * 5 + 1) % 11) as f32 * 0.05 - 0.2; }
+    for i in 0..v.len() { v[i] = ((i * 3 + 2) % 17) as f32 * 0.05 - 0.2; }
+    let mut out = vec![0.0f32; b * t * d];
+    unsafe {
+        ctx.attention_fwd_host(&q, &k, &v, &mut out, b, t, cap, d, nh, hd, scale)
+            .map_err(|e| e.to_string())?;
+    }
+    let mut ref_out = vec![0.0f32; b * t * d];
+    let mut ref_probs = vec![0.0f32; b * nh * t * cap];
+    for bi in 0..b {
+        for row in 0..t {
+            for h in 0..nh {
+                let qo = (bi * t + row) * d + h * hd;
+                let base = ((bi * nh + h) * t + row) * cap;
+                let mut m = f32::NEG_INFINITY;
+                for j in 0..=row {
+                    let ko = (bi * cap + j) * d + h * hd;
+                    let mut s = 0.0f32;
+                    for x in 0..hd { s += q[qo + x] * k[ko + x]; }
+                    let s = s * scale;
+                    ref_probs[base + j] = s;
+                    m = m.max(s);
+                }
+                let mut sum = 0.0f32;
+                for j in 0..=row {
+                    let e = (ref_probs[base + j] - m).exp();
+                    ref_probs[base + j] = e;
+                    sum += e;
+                }
+                let inv = 1.0 / sum;
+                for j in 0..=row { ref_probs[base + j] *= inv; }
+                for x in 0..hd {
+                    let mut acc = 0.0f32;
+                    for j in 0..=row {
+                        let vo = (bi * cap + j) * d + h * hd;
+                        acc += ref_probs[base + j] * v[vo + x];
+                    }
+                    ref_out[qo + x] = acc;
+                }
+            }
+        }
+    }
+    let mut maxe = 0.0f32;
+    for i in 0..out.len() { maxe = maxe.max((out[i] - ref_out[i]).abs()); }
+
+    let dctx: Vec<f32> = (0..b * t * d).map(|i| ((i * 11 + 5) % 19) as f32 * 0.02 - 0.2).collect();
+    let mut dq = vec![0.0f32; b * t * d];
+    let mut dk = vec![0.0f32; b * cap * d];
+    let mut dv = vec![0.0f32; b * cap * d];
+    unsafe {
+        ctx.attention_bwd_host(&q, &dctx, &k, &v, &mut dq, &mut dk, &mut dv, b, t, cap, d, nh, hd, scale)
+            .map_err(|e| e.to_string())?;
+    }
+    let mut rq = vec![0.0f32; b * t * d];
+    let mut rk = vec![0.0f32; b * cap * d];
+    let mut rv = vec![0.0f32; b * cap * d];
+    for bi in 0..b {
+        for h in 0..nh {
+            for row in 0..t {
+                let base = ((bi * nh + h) * t + row) * cap;
+                let qo = (bi * t + row) * d + h * hd;
+                let mut dp = vec![0.0f32; row + 1];
+                let mut spdp = 0.0f32;
+                for j in 0..=row {
+                    let vo = (bi * cap + j) * d + h * hd;
+                    let mut x = 0.0f32;
+                    for z in 0..hd { x += dctx[qo + z] * v[vo + z]; }
+                    dp[j] = x;
+                    spdp += ref_probs[base + j] * x;
+                }
+                for x in 0..hd {
+                    let mut acc = 0.0f32;
+                    for j in 0..=row {
+                        let ko = (bi * cap + j) * d + h * hd;
+                        let ds = ref_probs[base + j] * (dp[j] - spdp);
+                        acc += ds * k[ko + x];
+                    }
+                    rq[qo + x] = acc;
+                }
+                for j in 0..=row {
+                    let ko = (bi * cap + j) * d + h * hd;
+                    let ds = ref_probs[base + j] * (dp[j] - spdp);
+                    for x in 0..hd {
+                        rk[ko + x] += ds * q[qo + x];
+                        rv[ko + x] += ref_probs[base + j] * dctx[qo + x];
+                    }
+                }
+            }
+        }
+    }
+    let e = maxe
+        .max(dq.iter().zip(&rq).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max))
+        .max(dk.iter().zip(&rk).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max))
+        .max(dv.iter().zip(&rv).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max));
+    if e > 5e-4 {
+        return Err(format!("HIP attention 误差过大: {e:.3e}"));
+    }
+    Ok(format!("HIP attention 自检: fwd/bwd 误差 {e:.3e}\n"))
 }
