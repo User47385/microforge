@@ -2480,7 +2480,7 @@ impl Transformer {
         self.ws.ensure(&self.cfg, batch, seq, seq);
         self.ws.kv_len = 0;
         let t0 = std::time::Instant::now();
-        let skip_logits = crate::gpu::hip::resident_requested() && !self.cfg.tie_embeddings;
+        let skip_logits = crate::gpu::hip::resident_ready() && !self.cfg.tie_embeddings;
         forward_batch(&self.cfg, &self.params, &mut self.ws, tokens, batch, seq, 0, skip_logits)?;
         let tf = t0.elapsed();
         let t1 = std::time::Instant::now();
@@ -2975,7 +2975,7 @@ impl Transformer {
         let mut loss = 0.0f32;
         let mut ce_done = false;
         #[cfg(feature = "gpu")]
-        if crate::gpu::hip::resident_requested() && !cfg.tie_embeddings {
+        if crate::gpu::hip::resident_ready() && !cfg.tie_embeddings {
             if let Some(parts) = crate::gpu::hip::logits_ce_device(
                 &ws.xh,
                 &p[wo_off..wo_off + vocab * d],
@@ -3016,7 +3016,7 @@ impl Transformer {
             }
         }
         #[cfg(feature = "gpu")]
-        if !ce_done && crate::gpu::hip::resident_requested() && !cfg.tie_embeddings {
+        if !ce_done && crate::gpu::hip::resident_ready() && !cfg.tie_embeddings {
             return Err(Error::msg(
                 "显存常驻: device CE 路径失败（检查 hip-check 的 CE 自检 / 显存）",
             ));

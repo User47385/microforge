@@ -1708,6 +1708,10 @@ pub(crate) fn resident_init(
     }
 }
 
+pub(crate) fn resident_ready() -> bool {
+    res_global().lock().map(|g| g.is_some()).unwrap_or(false)
+}
+
 pub(crate) fn resident_zero_grads() {
     if let Some(res) = res_global().lock().unwrap().as_ref() {
         let _ = with_ctx(|c| -> Result<()> {
