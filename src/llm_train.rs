@@ -163,7 +163,14 @@ pub fn train(opts: &LmTrainOptions) -> Result<()> {
     let mut resident = false;
     if crate::gpu::hip::resident_requested() {
         resident_ranges = crate::transformer::resident_ranges(&net.cfg);
-        resident = crate::gpu::hip::resident_init(&mut net.params, &mut net.grads, &resident_ranges);
+        let (m_host, v_host) = opt.moments_mut();
+        resident = crate::gpu::hip::resident_init(
+            &mut net.params,
+            &mut net.grads,
+            m_host,
+            v_host,
+            &resident_ranges,
+        );
         if resident {
             println!(
                 "显存常驻训练: params/grads/AdamW 在 GPU，host 端只更新非投影参数（{} 个张量）",
@@ -266,7 +273,8 @@ pub fn train(opts: &LmTrainOptions) -> Result<()> {
         }
         if step % opts.save_every == 0 || i + 1 == opts.steps {
             if resident {
-                crate::gpu::hip::resident_sync_params(&mut net.params);
+                let (m_host, v_host) = opt.moments_mut();
+                crate::gpu::hip::resident_sync_state(&mut net.params, m_host, v_host);
             }
             let ck = LlmCheckpoint::new(
                 &net,

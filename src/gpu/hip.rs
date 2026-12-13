@@ -1635,6 +1635,8 @@ impl Ctx {
 pub(crate) fn resident_init(
     params: &mut [f32],
     grads: &mut [f32],
+    m_host: &mut [f32],
+    v_host: &mut [f32],
     ranges: &[(usize, usize)],
 ) -> bool {
     if !resident_requested() {
@@ -1650,7 +1652,12 @@ pub(crate) fn resident_init(
         let mut by_grad = HashMap::new();
         unsafe {
             for (idx, &(off, len)) in ranges.iter().enumerate() {
-                if len == 0 || off + len > params.len() || off + len > grads.len() {
+                if len == 0
+                    || off + len > params.len()
+                    || off + len > grads.len()
+                    || off + len > m_host.len()
+                    || off + len > v_host.len()
+                {
                     return Err(Error::msg("resident 参数范围越界"));
                 }
                 let mut w: *mut c_void = std::ptr::null_mut();
@@ -1675,8 +1682,21 @@ pub(crate) fn resident_init(
                     return Err(Error::msg("上传常驻权重失败"));
                 }
                 c.dev_zero(g, len)?;
-                c.dev_zero(m, len)?;
-                c.dev_zero(v, len)?;
+                if (c.rt.memcpy)(
+                    m,
+                    m_host[off..off + len].as_ptr() as *const c_void,
+                    bytes,
+                    MEMCPY_H2D,
+                ) != HIP_OK
+                    || (c.rt.memcpy)(
+                        v,
+                        v_host[off..off + len].as_ptr() as *const c_void,
+                        bytes,
+                        MEMCPY_H2D,
+                    ) != HIP_OK
+                {
+                    return Err(Error::msg("上传 Adam 状态失败"));
+                }
                 let t = RTensor { w, g, m, v, len };
                 by_param.insert((params[off..off + len].as_ptr() as usize, len), idx);
                 by_grad.insert((grads[off..off + len].as_ptr() as usize, len), idx);
@@ -1777,6 +1797,39 @@ pub(crate) fn resident_step(
         }
     });
     r.and_then(|x| x.ok()).is_some()
+}
+
+pub(crate) fn resident_sync_state(
+    params: &mut [f32],
+    m_host: &mut [f32],
+    v_host: &mut [f32],
+) {
+    let guard = match res_global().lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    let res = match guard.as_ref() {
+        Some(r) => r,
+        None => return,
+    };
+    let keys: Vec<(usize, usize)> = res.by_param.keys().copied().collect();
+    let _ = with_ctx(|c| -> Result<()> {
+        unsafe {
+            for key in &keys {
+                let idx = res.by_param[key];
+                let t = &res.tensors[idx];
+                let off = key.0;
+                let len = t.len;
+                if (c.rt.memcpy)(params[off..off + len].as_mut_ptr() as *mut c_void, t.w, len * 4, MEMCPY_D2H) != HIP_OK
+                    || (c.rt.memcpy)(m_host[off..off + len].as_mut_ptr() as *mut c_void, t.m, len * 4, MEMCPY_D2H) != HIP_OK
+                    || (c.rt.memcpy)(v_host[off..off + len].as_mut_ptr() as *mut c_void, t.v, len * 4, MEMCPY_D2H) != HIP_OK
+                {
+                    return Err(Error::msg("下载常驻状态失败"));
+                }
+            }
+            Ok(())
+        }
+    });
 }
 
 pub(crate) fn resident_sync_params(params: &mut [f32]) {
@@ -2474,7 +2527,9 @@ pub(crate) fn resident_path_check() -> std::result::Result<String, String> {
     let mut params: Vec<f32> = (0..len).map(|i| ((i * 3 + 1) % 17) as f32 * 0.02 - 0.1).collect();
     let mut grads = vec![0.0f32; len];
     let ranges = vec![(0usize, len)];
-    if !resident_init(&mut params, &mut grads, &ranges) {
+    let mut m_host = vec![0.0f32; len];
+    let mut v_host = vec![0.0f32; len];
+    if !resident_init(&mut params, &mut grads, &mut m_host, &mut v_host, &ranges) {
         return Err("常驻路径: resident_init 失败".into());
     }
     let x: Vec<f32> = (0..m * k).map(|i| ((i * 5 + 2) % 13) as f32 * 0.02).collect();

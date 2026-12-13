@@ -956,6 +956,10 @@ impl AdamW {
         Ok(())
     }
 
+    pub fn moments_mut(&mut self) -> (&mut [f32], &mut [f32]) {
+        (&mut self.m, &mut self.v)
+    }
+
     pub fn t(&self) -> u64 {
         self.t
     }
