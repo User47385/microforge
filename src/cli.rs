@@ -376,7 +376,8 @@ fn cuda_check(_args: &[String]) -> Result<()> {
 
 fn hip_check(_args: &[String]) -> Result<()> {
     let report = crate::gpu::hip::gpu_check().map_err(crate::error::Error::msg)?;
-    println!("{report}");
+    let path = crate::gpu::hip::resident_path_check().map_err(crate::error::Error::msg)?;
+    println!("{report}{path}");
     Ok(())
 }
 

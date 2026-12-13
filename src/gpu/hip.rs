@@ -2464,3 +2464,54 @@ fn ce_selftest(ctx: &Ctx) -> std::result::Result<String, String> {
         Ok(format!("HIP CE 自检: loss/dlogits 误差 {maxe:.3e}\n"))
     }
 }
+
+/// Full resident path smoke test (arena mapping + device-weight GEMM).
+pub(crate) fn resident_path_check() -> std::result::Result<String, String> {
+    std::env::set_var("MFO_GPU_RESIDENT", "1");
+    std::env::set_var("MFO_GPU_BACKEND", "hip");
+    let (m, n, k) = (8usize, 8usize, 8usize);
+    let len = n * k;
+    let mut params: Vec<f32> = (0..len).map(|i| ((i * 3 + 1) % 17) as f32 * 0.02 - 0.1).collect();
+    let mut grads = vec![0.0f32; len];
+    let ranges = vec![(0usize, len)];
+    if !resident_init(&mut params, &mut grads, &ranges) {
+        return Err("常驻路径: resident_init 失败".into());
+    }
+    let x: Vec<f32> = (0..m * k).map(|i| ((i * 5 + 2) % 13) as f32 * 0.02).collect();
+    let w = params.clone();
+    let mut y = vec![0.0f32; m * n];
+    let wdev = resident_weight_ptr(&w).ok_or("常驻路径: 权重未注册")?;
+    let ok = with_ctx(|c| unsafe { c.gemm_a_dev_b("gemm_nt", m, n, k, &x, wdev, &mut y, false) })
+        .and_then(|r| r.ok())
+        .is_some();
+    if !ok {
+        return Err("常驻路径: device-weight fwd 失败".into());
+    }
+    let mut r = vec![0.0f32; m * n];
+    for row in 0..m {
+        for col in 0..n {
+            let mut s = 0.0f32;
+            for t in 0..k { s += x[row * k + t] * w[col * k + t]; }
+            r[row * n + col] = s;
+        }
+    }
+    let mut e = 0.0f32;
+    for i in 0..y.len() { e = e.max((y[i] - r[i]).abs()); }
+    if e > 2e-4 { return Err(format!("常驻路径: 前向误差 {e:.3e}")); }
+    resident_zero_grads();
+    let dy: Vec<f32> = (0..m * n).map(|i| ((i * 7 + 3) % 11) as f32 * 0.01).collect();
+    let gdev = resident_grad_ptr(&grads[0..len]).ok_or("常驻路径: 梯度未注册")?;
+    let ok = with_ctx(|c| unsafe { c.gemm_dev_c("gemm_tn", n, k, m, &dy, &x, gdev, true) })
+        .and_then(|r| r.ok())
+        .is_some();
+    if !ok {
+        return Err("常驻路径: device-grad bwd_w 失败".into());
+    }
+    resident_step(0.001, 0.1, 0.9, 0.999, 1e-8, 1, 1.0, 1.0);
+    resident_sync_params(&mut params);
+    if !params.iter().all(|v| v.is_finite()) {
+        return Err("常驻路径: 参数非有限".into());
+    }
+    std::env::remove_var("MFO_GPU_RESIDENT");
+    Ok(format!("常驻路径自检: 前向误差 {e:.3e}, AdamW+同步完成\n"))
+}
