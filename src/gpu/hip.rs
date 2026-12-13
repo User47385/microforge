@@ -226,15 +226,29 @@ gemm_tn(int M,int N,int K,const float* __restrict__ A,const float* __restrict__ 
     if(gr<M&&gc<N){if(add)C[gr*N+gc]+=acc[i][j];else C[gr*N+gc]=acc[i][j];}}}
 }
 extern "C" __global__ void k_zero(float* p, long n) {
-    long i = blockIdx.x * blockDim.x + threadIdx.x;
+    long n4 = n >> 2;
+    float4* p4 = (float4*)p;
+    long i = blockIdx.x * (long)blockDim.x + threadIdx.x;
     long stride = (long)gridDim.x * blockDim.x;
-    for (; i < n; i += stride) p[i] = 0.f;
+    float4 z = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (; i < n4; i += stride) p4[i] = z;
+    long tail = n4 << 2;
+    long j = tail + blockIdx.x * blockDim.x + threadIdx.x;
+    if (j < n) p[j] = 0.f;
 }
 extern "C" __global__ void k_sumsq(const float* p, long n, float* out) {
-    long i = blockIdx.x * blockDim.x + threadIdx.x;
+    long n4 = n >> 2;
+    const float4* p4 = (const float4*)p;
+    long i = blockIdx.x * (long)blockDim.x + threadIdx.x;
     long stride = (long)gridDim.x * blockDim.x;
     float s = 0.f;
-    for (; i < n; i += stride) s += p[i] * p[i];
+    for (; i < n4; i += stride) {
+        float4 x = p4[i];
+        s += x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w;
+    }
+    long tail = n4 << 2;
+    long j = tail + blockIdx.x * blockDim.x + threadIdx.x;
+    if (j < n) s += p[j] * p[j];
     __shared__ float sh[256];
     int t = threadIdx.x;
     sh[t] = s;
@@ -249,18 +263,39 @@ extern "C" __global__ void k_adamw(float* p, float* g, float* m, float* v, long 
                                    float lr, float wd, float b1, float b2,
                                    float eps, float bc1, float bc2,
                                    float clip, float scale) {
-    long i = blockIdx.x * blockDim.x + threadIdx.x;
+    long n4 = n >> 2;
+    float4* p4 = (float4*)p;
+    float4* g4 = (float4*)g;
+    float4* m4 = (float4*)m;
+    float4* v4 = (float4*)v;
+    long i = blockIdx.x * (long)blockDim.x + threadIdx.x;
     long stride = (long)gridDim.x * blockDim.x;
-    for (; i < n; i += stride) {
-        float gi = g[i] * scale * clip;
-        float mi = b1 * m[i] + (1.f - b1) * gi;
-        float vi = b2 * v[i] + (1.f - b2) * gi * gi;
-        m[i] = mi;
-        v[i] = vi;
+    for (; i < n4; i += stride) {
+        float4 pv = p4[i], gv = g4[i], mv = m4[i], vv = v4[i];
+        for (int c = 0; c < 4; c++) {
+            float gi = reinterpret_cast<float*>(&gv)[c] * scale * clip;
+            float mi = b1 * reinterpret_cast<float*>(&mv)[c] + (1.f - b1) * gi;
+            float vi = b2 * reinterpret_cast<float*>(&vv)[c] + (1.f - b2) * gi * gi;
+            reinterpret_cast<float*>(&mv)[c] = mi;
+            reinterpret_cast<float*>(&vv)[c] = vi;
+            float mh = mi / bc1;
+            float vh = vi / bc2;
+            float pi = reinterpret_cast<float*>(&pv)[c];
+            reinterpret_cast<float*>(&pv)[c] = pi - lr * (mh / (sqrtf(vh) + eps) + wd * pi);
+            reinterpret_cast<float*>(&gv)[c] = 0.f;
+        }
+        p4[i] = pv; g4[i] = gv; m4[i] = mv; v4[i] = vv;
+    }
+    long tail = n4 << 2;
+    for (long j = tail + blockIdx.x * blockDim.x + threadIdx.x; j < n; j += stride) {
+        float gi = g[j] * scale * clip;
+        float mi = b1 * m[j] + (1.f - b1) * gi;
+        float vi = b2 * v[j] + (1.f - b2) * gi * gi;
+        m[j] = mi; v[j] = vi;
         float mh = mi / bc1;
         float vh = vi / bc2;
-        p[i] -= lr * (mh / (sqrtf(vh) + eps) + wd * p[i]);
-        g[i] = 0.f;
+        p[j] -= lr * (mh / (sqrtf(vh) + eps) + wd * p[j]);
+        g[j] = 0.f;
     }
 }
 
@@ -492,9 +527,15 @@ extern "C" __global__ void rope_k(
 }
 
 extern "C" __global__ void k_copy(float* dst, const float* src, long n) {
+    long n4 = n >> 2;
+    float4* d4 = (float4*)dst;
+    const float4* s4 = (const float4*)src;
     long i = blockIdx.x * (long)blockDim.x + threadIdx.x;
     long stride = (long)gridDim.x * blockDim.x;
-    for (; i < n; i += stride) dst[i] = src[i];
+    for (; i < n4; i += stride) d4[i] = s4[i];
+    long tail = n4 << 2;
+    long j = tail + blockIdx.x * blockDim.x + threadIdx.x;
+    if (j < n) dst[j] = src[j];
 }
 
 "#;
@@ -1694,7 +1735,7 @@ impl Ctx {
         clip: f32,
         scale: f32,
     ) -> Result<()> {
-        let grid = ((t.len as u64 + 255) / 256).min(4096) as u32;
+        let grid = ((((t.len as u64 + 3) / 4) + 255) / 256).min(4096) as u32;
         let mut p = t.w;
         let mut g = t.g;
         let mut m = t.m;
@@ -2830,7 +2871,7 @@ impl Ctx {
     }
 
     unsafe fn dev_zero_async(&self, p: *mut c_void, len: usize) -> Result<()> {
-        let grid = ((len as u64 + 255) / 256).min(4096) as u32;
+        let grid = ((((len as u64 + 3) / 4) + 255) / 256).min(4096) as u32;
         let mut pp = p;
         let mut n = len as i64;
         let mut args: [*mut c_void; 2] = [
@@ -2841,7 +2882,7 @@ impl Ctx {
     }
 
     unsafe fn dev_copy(&self, dst: *mut c_void, src: *mut c_void, len: usize) -> Result<()> {
-        let grid = ((len as u64 + 255) / 256).min(4096) as u32;
+        let grid = ((((len as u64 + 3) / 4) + 255) / 256).min(4096) as u32;
         let mut dp = dst;
         let mut sp = src;
         let mut n = len as i64;
@@ -2854,7 +2895,7 @@ impl Ctx {
     }
 
     unsafe fn dev_sumsq_async(&self, g: *mut c_void, len: usize, out: *mut c_void) -> Result<()> {
-        let grid = ((len as u64 + 255) / 256).min(4096) as u32;
+        let grid = ((((len as u64 + 3) / 4) + 255) / 256).min(4096) as u32;
         let mut gp = g;
         let mut n = len as i64;
         let mut op = out;
