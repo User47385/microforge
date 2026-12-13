@@ -2857,7 +2857,7 @@ impl Ctx {
         }
         *g = Some(FfnCache {
             n, d, f, layers: v,
-            dffn: self.alloc_f32(n * d)?,
+            dffn: self.alloc_f32(n * f)?,
             dgate: self.alloc_f32(n * f)?,
             dup: self.alloc_f32(n * f)?,
             tmp: self.alloc_f32(n * d)?,
@@ -3005,7 +3005,17 @@ pub(crate) fn ffn_backward(
         c.release(dd, n * d * 4);
         res
     });
-    r.and_then(|x| x.ok()).is_some()
+    match r {
+        Some(Ok(())) => true,
+        Some(Err(e)) => {
+            eprintln!("FFN device 反向内部错误: {e}");
+            false
+        }
+        None => {
+            eprintln!("FFN device 反向: HIP context 不可用");
+            false
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
