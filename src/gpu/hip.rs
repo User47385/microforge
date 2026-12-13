@@ -3186,3 +3186,87 @@ pub(crate) fn attention_backward_resident(
     });
     r.and_then(|x| x.ok()).is_some()
 }
+
+/// End-to-end resident training equivalence check on a tiny model.
+///
+/// Runs the same batch twice: once through the non-resident HIP path and once
+/// through the device-resident path, then compares loss and post-AdamW params.
+pub(crate) fn resident_train_check() -> std::result::Result<String, String> {
+    std::env::set_var("MFO_GPU_BACKEND", "hip");
+    std::env::set_var("MFO_GPU_RESIDENT", "1");
+    std::env::set_var("MFO_GPU_ATTN", "1");
+    use crate::optim::AdamW;
+    use crate::rng::Rng;
+    use crate::transformer::{Transformer, TransformerConfig};
+    let cfg = TransformerConfig {
+        vocab_size: 64,
+        d_model: 16,
+        n_heads: 2,
+        n_layers: 1,
+        d_ff: 32,
+        max_seq: 16,
+        rope_theta: 10000.0,
+        tie_embeddings: false,
+    };
+    cfg.validate().map_err(|e| e.to_string())?;
+    let mut rng = Rng::new(7);
+    let base = Transformer::new(cfg.clone(), &mut rng).map_err(|e| e.to_string())?;
+    let p0 = base.params.clone();
+    let (b, t) = (2usize, 8usize);
+    let n = b * t;
+    let tokens: Vec<u32> = (0..n).map(|i| ((i * 7 + 3) % 64) as u32).collect();
+    let targets: Vec<u32> = (0..n).map(|i| ((i * 11 + 5) % 64) as u32).collect();
+    let lr = 1e-4f32;
+    let wd = 0.1f32;
+
+    // Reference: non-resident HIP path.
+    let mut ref_net = Transformer::from_params(cfg.clone(), p0.clone()).map_err(|e| e.to_string())?;
+    let mut ref_opt = AdamW::new(ref_net.param_count(), lr, wd).map_err(|e| e.to_string())?;
+    let ref_loss = ref_net
+        .loss_and_backward_batch(&tokens, &targets, b, t)
+        .map_err(|e| e.to_string())?;
+    let ref_norm = crate::optim::global_norm(&ref_net.grads);
+    ref_opt
+        .step_pre_scaled(&mut ref_net.params, &ref_net.grads, None, 1.0)
+        .map_err(|e| e.to_string())?;
+
+    // Resident: params/grads/Adam/activations on device.
+    let mut net = Transformer::from_params(cfg.clone(), p0).map_err(|e| e.to_string())?;
+    let mut opt = AdamW::new(net.param_count(), lr, wd).map_err(|e| e.to_string())?;
+    let ranges = crate::transformer::resident_ranges(&net.cfg);
+    let (m_host, v_host) = opt.moments_mut();
+    if !resident_init(&mut net.params, &mut net.grads, m_host, v_host, &ranges) {
+        return Err("resident-check: 显存常驻初始化失败".into());
+    }
+    let loss = net
+        .loss_and_backward_batch(&tokens, &targets, b, t)
+        .map_err(|e| e.to_string())?;
+    let host_norm = crate::optim::global_norm_skip(&net.grads, &ranges);
+    let dev_norm = resident_grad_norm();
+    let norm = ((host_norm as f64).powi(2) + (dev_norm as f64).powi(2)).sqrt() as f32;
+    let (b1, b2) = opt.betas();
+    opt.step_masked(&mut net.params, &net.grads, 1.0, &ranges)
+        .map_err(|e| e.to_string())?;
+    if !resident_step(lr, wd, b1, b2, opt.eps(), opt.t(), 1.0, 1.0) {
+        return Err("resident-check: resident AdamW 失败".into());
+    }
+    let (m_host, v_host) = opt.moments_mut();
+    resident_sync_state(&mut net.params, m_host, v_host);
+    let dl = (loss - ref_loss).abs();
+    let dn = (norm - ref_norm).abs();
+    let mut dp = 0.0f32;
+    for (a, c) in net.params.iter().zip(&ref_net.params) {
+        dp = dp.max((a - c).abs());
+    }
+    if !loss.is_finite() || !norm.is_finite() {
+        return Err("resident-check: loss/gnorm 非有限".into());
+    }
+    if dl > 2e-2 || dn > 2e-2 * (1.0 + ref_norm.abs()) || dp > 2e-4 {
+        return Err(format!(
+            "resident 训练与参考不一致: dloss={dl:.3e} dgnorm={dn:.3e} dparam={dp:.3e}"
+        ));
+    }
+    Ok(format!(
+        "resident 训练对比: loss {loss:.6}/{ref_loss:.6}, gnorm {norm:.4}/{ref_norm:.4}, dparam {dp:.2e}\n"
+    ))
+}
