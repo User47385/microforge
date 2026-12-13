@@ -1290,7 +1290,7 @@ fn resident_selftest(ctx: &Ctx) -> std::result::Result<String, String> {
         let t = 1u64;
         let bc1 = 1.0 - b1.powi(t as i32);
         let bc2 = 1.0 - b2.powi(t as i32);
-        let rt = RTensor { w, g, m, v, len: n };
+        let rt = RTensor { w, g, m, v, len: n, off: 0 };
         ctx.dev_adamw(&rt, lr, wd, b1, b2, eps, bc1, bc2, 1.0, 1.0)
             .map_err(|e| e.to_string())?;
         ctx.sync().map_err(|e| e.to_string())?;
@@ -1605,6 +1605,7 @@ struct RTensor {
     m: *mut c_void,
     v: *mut c_void,
     len: usize,
+    off: usize,
 }
 
 struct Resident {
@@ -1897,7 +1898,7 @@ pub(crate) fn resident_init(
                 {
                     return Err(Error::msg("上传 Adam 状态失败"));
                 }
-                let t = RTensor { w, g, m, v, len };
+                let t = RTensor { w, g, m, v, len, off };
                 by_param.insert((params[off..off + len].as_ptr() as usize, len), idx);
                 by_grad.insert((grads[off..off + len].as_ptr() as usize, len), idx);
                 tensors.push(t);
@@ -2018,7 +2019,7 @@ pub(crate) fn resident_sync_state(
             for key in &keys {
                 let idx = res.by_param[key];
                 let t = &res.tensors[idx];
-                let off = key.0;
+                let off = t.off;
                 let len = t.len;
                 if (c.rt.memcpy)(params[off..off + len].as_mut_ptr() as *mut c_void, t.w, len * 4, MEMCPY_D2H) != HIP_OK
                     || (c.rt.memcpy)(m_host[off..off + len].as_mut_ptr() as *mut c_void, t.m, len * 4, MEMCPY_D2H) != HIP_OK
@@ -2048,7 +2049,7 @@ pub(crate) fn resident_sync_params(params: &mut [f32]) {
                 let idx = res.by_param[key];
                 let t = &res.tensors[idx];
                 let e = (c.rt.memcpy)(
-                    params[key.0..key.0 + t.len].as_mut_ptr() as *mut c_void,
+                    params[t.off..t.off + t.len].as_mut_ptr() as *mut c_void,
                     t.w,
                     t.len * 4,
                     MEMCPY_D2H,
