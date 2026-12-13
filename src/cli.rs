@@ -191,6 +191,8 @@ pub fn dispatch(cmd: &str, args: &[String]) -> Result<()> {
         "gpu-check" => gpu_check(args),
         "hip-check" | "rocm-check" => hip_check(args),
         "cuda-check" | "nvidia-check" => cuda_check(args),
+        "resident-check" => resident_check(args),
+        "lazy" => cmd_lazy(args),
         "chat" => cmd_chat(args),
         "gguf" => cmd_gguf(args),
         "lm-generate" => cmd_lm_generate(args),
@@ -366,6 +368,25 @@ fn cmd_worker(args: &[String]) -> Result<()> {
         device: parse_device(&a)?,
     };
     worker_run(&opts)
+}
+
+fn cmd_lazy(args: &[String]) -> Result<()> {
+    let a = crate::cli::ArgMap::parse(args)?;
+    let opts = crate::lazy::LazyOptions {
+        input: std::path::PathBuf::from(a.req("in")?),
+        out_dir: std::path::PathBuf::from(a.get("out").unwrap_or("runs/lazy")),
+        vocab: a.usize_or("vocab", 32768)?,
+        threads: a.usize_or("threads", crate::kernels::par_threads().max(1))?,
+        clean: !a.flag("keep"),
+        unpack: a.flag("unpack"),
+    };
+    crate::lazy::run(&opts)
+}
+
+fn resident_check(_args: &[String]) -> Result<()> {
+    let report = crate::gpu::hip::resident_train_check().map_err(crate::error::Error::msg)?;
+    println!("{report}");
+    Ok(())
 }
 
 fn cuda_check(_args: &[String]) -> Result<()> {
@@ -544,6 +565,8 @@ pub fn print_help() {
   gpu-check                                                                # OpenCL GEMM/融合 kernel 自检（真机验证）
   hip-check                                                                # AMD HIP/ROCm GEMM 自检
   cuda-check                                                               # NVIDIA CUDA GEMM 自检
+  resident-check                                                           # 显存常驻训练 vs 非常驻 HIP 路径的 loss/梯度/参数一致性
+  lazy --in <文件夹> [--out runs/lazy] [--vocab 32768] [--threads N]       # 懒人模式：自动提取文本 -> BPE -> 分词
   --opt：优化2.0 = CPU 优化 + 自动 GPU（GEMM offload；真机 AMD 验证通过）。
     GPU attention 默认关（老驱动可能 GPU reset），可用 MFO_GPU_ATTN=1 开启。
     也可显式 --gpu-transformer；自检失败/错误自动回退 CPU。

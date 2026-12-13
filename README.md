@@ -96,6 +96,19 @@ microforge 反其道而行：
 
 ---
 
+## 懒人模式（数据集文件夹一键处理）
+
+菜单 **13**，或：
+
+```bash
+./mforge --no-admin lazy --in ~/.cache/huggingface/hub --out runs/lazy --vocab 32768
+```
+
+自动扫描 `txt / csv / tsv / json / jsonl / parquet / arrow / WARC / WAT / WET`，
+处理 `.gz/.zst`；**多线程提取**（zip/tar 需 `--unpack` 显式启用，防压缩炸弹），然后自动 BPE + 分词，
+输出 `runs/lazy/corpus.bpe` 与 `runs/lazy/corpus.bin`。
+Parquet/Arrow 需要本机 `python3` + `pyarrow`（云上通常已装）；没有时跳过并提示。
+
 ## 快速开始
 
 ### 环境要求

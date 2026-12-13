@@ -234,6 +234,7 @@ pub fn run() -> Result<()> {
         println!("  10) 自动微分 demo（Rc<RefCell<Node>>）");
         println!("  11) 当前默认配置");
         println!("  12) 导出 GGUF（llama 架构）");
+        println!("  13) 懒人模式（文件夹 -> 自动提取 -> BPE -> 分词）");
         println!("   0) 退出");
         let choice = match prompt("请选择", "0") {
             Ok(v) => v,
@@ -304,6 +305,7 @@ pub fn run() -> Result<()> {
                 Ok(())
             }
             "12" => menu_gguf(&mut cfg),
+            "13" => menu_lazy(&mut cfg),
             "0" => {
                 cfg.save()?;
                 println!("已保存配置到 {CFG_PATH}，再见。");
@@ -317,6 +319,32 @@ pub fn run() -> Result<()> {
         let _ = cfg.save();
         pause();
     }
+}
+
+fn menu_lazy(cfg: &mut Cfg) -> Result<()> {
+    println!("\n-- 懒人模式：文件夹 -> 文本 -> BPE -> token 语料 --");
+    println!("支持: txt csv tsv json jsonl parquet arrow WARC WAT WET");
+    println!("      自动处理 .gz / .zst / zip / tar，多线程提取");
+    let input = prompt("数据集文件夹", &cfg.get("lazy_input", "runs/dataset"))?;
+    let out_dir = prompt("输出目录", &cfg.get("lazy_out", "runs/lazy"))?;
+    let vocab = prompt_usize("BPE 词表大小（256-65535）", 32768)?;
+    let threads = prompt_usize("提取线程", crate::kernels::par_threads().max(1))?;
+    let clean = prompt_bool("分词后删除中间文本（省磁盘）", true)?;
+    let unpack = prompt_bool("自动解压 zip/tar（有压缩炸弹风险，默认否）", false)?;
+    let opts = crate::lazy::LazyOptions {
+        input: std::path::PathBuf::from(&input),
+        out_dir: std::path::PathBuf::from(&out_dir),
+        vocab,
+        threads,
+        clean,
+        unpack,
+    };
+    crate::lazy::run(&opts)?;
+    cfg.set("lazy_input", input);
+    cfg.set("bpe", format!("{out_dir}/corpus.bpe"));
+    cfg.set("token_data", format!("{out_dir}/corpus.bin"));
+    cfg.set("lazy_out", out_dir);
+    Ok(())
 }
 
 fn menu_convert(cfg: &mut Cfg) -> Result<()> {
