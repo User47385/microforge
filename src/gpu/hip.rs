@@ -110,7 +110,6 @@ struct Blas {
     _lib: LibHandle,
     handle: *mut c_void,
     sgemm: FnBlasSgemm,
-    set_stream: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
 }
 unsafe impl Send for Blas {}
 unsafe impl Sync for Blas {}
@@ -162,7 +161,7 @@ fn load_blas() -> Option<Blas> {
             }
         }
         eprintln!("HIP 大 GEMM: hipBLAS 已启用");
-        return Some(Blas { _lib: lib, handle, sgemm, set_stream });
+        return Some(Blas { _lib: lib, handle, sgemm });
     }
     None
 }
