@@ -1712,8 +1712,16 @@ pub(crate) fn resident_init(
     if !resident_requested() {
         return false;
     }
+    // Ensure the automatic backend selector has run (it sets MFO_GPU_BACKEND
+    // and initializes the HIP context) before we test the HIP gate.
+    if !crate::gpu::backend::enabled() {
+        eprintln!("MFO_GPU_RESIDENT=1 但自动后端不可用，回退普通路径");
+        return false;
+    }
     if !enabled() {
-        eprintln!("MFO_GPU_RESIDENT=1 但 HIP 后端不可用，回退普通路径");
+        eprintln!(
+            "MFO_GPU_RESIDENT=1 但 HIP 后端不可用（当前后端不是 HIP），回退普通路径"
+        );
         return false;
     }
     let built = with_ctx(|c| -> Result<Resident> {
