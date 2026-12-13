@@ -913,6 +913,62 @@ pub(crate) fn gpu_check() -> std::result::Result<String, String> {
     gpu_check_ctx(&ctx)
 }
 
+fn resident_selftest(ctx: &Ctx) -> std::result::Result<String, String> {
+    unsafe {
+        let n = 257usize;
+        let base: Vec<f32> = (0..n).map(|i| (i as f32 * 0.01) - 1.0).collect();
+        let grad: Vec<f32> = (0..n).map(|i| ((i * 7 + 3) % 11) as f32 * 0.01).collect();
+        let mut w: *mut c_void = std::ptr::null_mut();
+        let mut g: *mut c_void = std::ptr::null_mut();
+        let mut m: *mut c_void = std::ptr::null_mut();
+        let mut v: *mut c_void = std::ptr::null_mut();
+        let bytes = n * 4;
+        for p in [&mut w, &mut g, &mut m, &mut v] {
+            if (ctx.rt.malloc)(p, bytes) != HIP_OK {
+                return Err("常驻自检: hipMalloc 失败".into());
+            }
+        }
+        if (ctx.rt.memcpy)(w, base.as_ptr() as *const c_void, bytes, MEMCPY_H2D) != HIP_OK
+            || (ctx.rt.memcpy)(g, grad.as_ptr() as *const c_void, bytes, MEMCPY_H2D) != HIP_OK
+        {
+            return Err("常驻自检: 上传失败".into());
+        }
+        ctx.dev_zero(m, n).map_err(|e| e.to_string())?;
+        ctx.dev_zero(v, n).map_err(|e| e.to_string())?;
+        let lr = 0.003f32;
+        let wd = 0.1f32;
+        let (b1, b2, eps) = (0.9f32, 0.999f32, 1e-8f32);
+        let t = 1u64;
+        let bc1 = 1.0 - b1.powi(t as i32);
+        let bc2 = 1.0 - b2.powi(t as i32);
+        let rt = RTensor { w, g, m, v, len: n };
+        ctx.dev_adamw(&rt, lr, wd, b1, b2, eps, bc1, bc2, 1.0, 1.0)
+            .map_err(|e| e.to_string())?;
+        ctx.sync().map_err(|e| e.to_string())?;
+        let mut got = vec![0.0f32; n];
+        if (ctx.rt.memcpy)(got.as_mut_ptr() as *mut c_void, w, bytes, MEMCPY_D2H) != HIP_OK {
+            return Err("常驻自检: 下载失败".into());
+        }
+        let mut maxe = 0.0f32;
+        for i in 0..n {
+            let gi = grad[i];
+            let mi = (1.0 - b1) * gi;
+            let vi = (1.0 - b2) * gi * gi;
+            let mh = mi / bc1;
+            let vh = vi / bc2;
+            let expect = base[i] - lr * (mh / (vh.sqrt() + eps) + wd * base[i]);
+            maxe = maxe.max((got[i] - expect).abs());
+        }
+        for p in [w, g, m, v] {
+            let _ = (ctx.rt.free)(p);
+        }
+        if maxe > 2e-5 {
+            return Err(format!("常驻 AdamW 误差过大: {maxe:.3e}"));
+        }
+        Ok(format!("常驻 kernel 自检: AdamW 误差 {maxe:.3e}\n"))
+    }
+}
+
 fn gpu_check_ctx(ctx: &Ctx) -> std::result::Result<String, String> {
     let mut out = String::new();
     out.push_str(&format!("HIP 设备: {} ({})\n", ctx.name, ctx.arch));
@@ -979,6 +1035,8 @@ fn gpu_check_ctx(ctx: &Ctx) -> std::result::Result<String, String> {
     if e > 2e-2 * (1.0 + r.iter().fold(0.0f32, |m, v| m.max(v.abs()))) {
         return Err(format!("gemm_tn 误差过大: {e}"));
     }
+    let resident_msg = resident_selftest(ctx)?;
+    out.push_str(&resident_msg);
     // Weight-cache path (used by forward/backward-x in training).
     let (wm, wn, wk) = (512usize, 320usize, 128usize);
     let wa: Vec<f32> = (0..wm * wk).map(|i| ((i * 3 + 1) % 11) as f32 * 0.02 - 0.1).collect();
