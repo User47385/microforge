@@ -474,13 +474,14 @@ extern "C" __global__ void rope_k(
         float s = sinv[(long)r * HALF + i];
         if (backward) s = -s;
         int hd = 2 * HALF;
-        long base = row * D + (long)h * hd + (long)i * 2;
-        float q0 = q[base], q1 = q[base + 1];
+        long base = row * D + (long)h * hd + (long)i;
+        long base2 = base + HALF;
+        float q0 = q[base], q1 = q[base2];
         q[base] = q0 * c - q1 * s;
-        q[base + 1] = q0 * s + q1 * c;
-        float k0 = k[base], k1 = k[base + 1];
+        q[base2] = q0 * s + q1 * c;
+        float k0 = k[base], k1 = k[base2];
         k[base] = k0 * c - k1 * s;
-        k[base + 1] = k0 * s + k1 * c;
+        k[base2] = k0 * s + k1 * c;
     }
 }
 
@@ -2890,7 +2891,7 @@ pub(crate) fn ffn_forward(
             c.up(gd, gamma)?;
             let mut rows = n as i32;
             let mut dd = d as i32;
-            let mut eps = 1e-6f32;
+            let mut eps = 1e-5f32;
             let mut pad = 0i32;
             let mut xp = xd; let mut gp = gd; let mut op = cache.layers[l].xn2;
             let mut args: [*mut c_void; 7] = [
@@ -3243,7 +3244,7 @@ pub(crate) fn attention_forward_resident(
             c.up(sib, sin)?;
             let mut rows = n as i32;
             let mut dd = d as i32;
-            let mut eps = 1e-6f32;
+            let mut eps = 1e-5f32;
             let mut pad = 0i32;
             let mut xp = xd; let mut gp = gd; let mut op = lay.xn1;
             let mut args: [*mut c_void; 7] = [
