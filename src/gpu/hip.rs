@@ -3464,3 +3464,109 @@ pub(crate) fn resident_train_check() -> std::result::Result<String, String> {
         "resident 训练对比: loss {loss:.6}/{ref_loss:.6}, gnorm {norm:.4}/{ref_norm:.4}, dparam {dp:.2e}\n"
     ))
 }
+
+#[cfg(test)]
+mod blas_layout_tests {
+    // Emulates hipBLAS column-major SGEMM on row-major buffers and checks that
+    // the op/lda/ldb/ldc mapping used by `Ctx::blas_gemm` is correct.
+    fn col_get(buf: &[f32], row: usize, col: usize, ld: usize) -> f32 {
+        buf[col * ld + row]
+    }
+
+    fn emulate(
+        op_a: i32,
+        op_b: i32,
+        m: usize,
+        n: usize,
+        k: usize,
+        a: &[f32],
+        lda: usize,
+        b: &[f32],
+        ldb: usize,
+        c: &mut [f32],
+        ldc: usize,
+    ) {
+        for i in 0..m {
+            for j in 0..n {
+                let mut s = 0.0f32;
+                for p in 0..k {
+                    let av = if op_a == 112 {
+                        col_get(a, p, i, lda)
+                    } else {
+                        col_get(a, i, p, lda)
+                    };
+                    let bv = if op_b == 112 {
+                        col_get(b, j, p, ldb)
+                    } else {
+                        col_get(b, p, j, ldb)
+                    };
+                    s += av * bv;
+                }
+                c[j * ldc + i] = s;
+            }
+        }
+    }
+
+    #[test]
+    fn row_major_gemm_mappings() {
+        let (m, n, k) = (5usize, 7usize, 3usize);
+        let a: Vec<f32> = (0..m * k).map(|i| i as f32 * 0.1 + 1.0).collect();
+        let b_nt: Vec<f32> = (0..n * k).map(|i| i as f32 * 0.2 - 1.0).collect();
+        let b_nn: Vec<f32> = (0..k * n).map(|i| i as f32 * 0.2 - 1.0).collect();
+        let mut want = vec![0.0f32; m * n];
+        for i in 0..m {
+            for j in 0..n {
+                let mut s = 0.0f32;
+                for p in 0..k {
+                    s += a[i * k + p] * b_nt[j * k + p];
+                }
+                want[i * n + j] = s;
+            }
+        }
+        // nt: A'=B row-major [n,k] -> col k x n (T), B'=A [m,k] -> col k x m (N)
+        let mut got = vec![0.0f32; n * m];
+        emulate(112, 111, n, m, k, &b_nt, k, &a, k, &mut got, n);
+        for i in 0..m {
+            for j in 0..n {
+                assert!((got[i * n + j] - want[i * n + j]).abs() < 1e-5);
+            }
+        }
+        // nn
+        let mut want_nn = vec![0.0f32; m * n];
+        for i in 0..m {
+            for j in 0..n {
+                let mut s = 0.0f32;
+                for p in 0..k {
+                    s += a[i * k + p] * b_nn[p * n + j];
+                }
+                want_nn[i * n + j] = s;
+            }
+        }
+        let mut got_nn = vec![0.0f32; n * m];
+        emulate(111, 111, n, m, k, &b_nn, n, &a, k, &mut got_nn, n);
+        for i in 0..m {
+            for j in 0..n {
+                assert!((got_nn[i * n + j] - want_nn[i * n + j]).abs() < 1e-5);
+            }
+        }
+        // tn: C_row[m,n] = A_row[k,m]^T * B_row[k,n]
+        let a_tn: Vec<f32> = (0..k * m).map(|i| i as f32 * 0.3 + 0.5).collect();
+        let mut want_tn = vec![0.0f32; m * n];
+        for i in 0..m {
+            for j in 0..n {
+                let mut s = 0.0f32;
+                for p in 0..k {
+                    s += a_tn[p * m + i] * b_nn[p * n + j];
+                }
+                want_tn[i * n + j] = s;
+            }
+        }
+        let mut got_tn = vec![0.0f32; n * m];
+        emulate(111, 112, n, m, k, &b_nn, n, &a_tn, m, &mut got_tn, n);
+        for i in 0..m {
+            for j in 0..n {
+                assert!((got_tn[i * n + j] - want_tn[i * n + j]).abs() < 1e-5);
+            }
+        }
+    }
+}
