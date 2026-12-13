@@ -110,6 +110,7 @@ struct Blas {
     _lib: LibHandle,
     handle: *mut c_void,
     sgemm: FnBlasSgemm,
+    set_stream: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
 }
 unsafe impl Send for Blas {}
 unsafe impl Sync for Blas {}
@@ -147,14 +148,21 @@ fn load_blas() -> Option<Blas> {
                 None => continue,
             })
         };
+        let set_stream: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32> = unsafe {
+            lib.symbol("hipblasSetStream")
+                .map(|p| std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>(p))
+        };
         let mut handle: *mut c_void = std::ptr::null_mut();
         unsafe {
             if create(&mut handle) != 0 || handle.is_null() {
                 continue;
             }
+            if let Some(set) = set_stream {
+                let _ = set(handle, std::ptr::null_mut());
+            }
         }
         eprintln!("HIP 大 GEMM: hipBLAS 已启用");
-        return Some(Blas { _lib: lib, handle, sgemm });
+        return Some(Blas { _lib: lib, handle, sgemm, set_stream });
     }
     None
 }
