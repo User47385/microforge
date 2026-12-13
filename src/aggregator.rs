@@ -112,6 +112,7 @@ pub fn run(opts: &AggOptions) -> Result<()> {
         .map_err(|e| Error::msg(format!("连接 root {} 失败: {e}", opts.root)))?;
     root.set_nodelay(true).ok();
     root.set_read_timeout(Some(Duration::from_millis(200)))?;
+    root.set_write_timeout(Some(Duration::from_secs(60)))?;
     let mut root_writer = root.try_clone().map_err(|e| Error::msg(e.to_string()))?;
     write_frame(
         &mut root_writer,
@@ -193,6 +194,15 @@ pub fn run(opts: &AggOptions) -> Result<()> {
                             opts.timeout_ms,
                             opts.quantize_weights,
                         )?);
+                        if pending.as_ref().is_some_and(|p| p.remaining.is_empty()) {
+                            let done = pending.take().unwrap();
+                            send_root_grad(
+                                &mut root_writer,
+                                opts.quantize,
+                                &done,
+                                &done.grads,
+                            )?;
+                        }
                     }
                     other => {
                         return Err(Error::msg(format!(
@@ -228,36 +238,8 @@ pub fn run(opts: &AggOptions) -> Result<()> {
                 }
                 if p.remaining.is_empty() {
                     let done = pending.take().unwrap();
-                    root_grads = done.grads;
-                    if opts.quantize {
-                        let (q, scale) = quantize_grads(&root_grads);
-                        write_frame(
-                            &mut root_writer,
-                            &Msg::GradQ {
-                                round: done.round,
-                                work_id: done.work_id,
-                                weights_version: done.weights_version,
-                                count: done.count as u32,
-                                loss_sum: done.loss_sum,
-                                scale,
-                                grads: q,
-                            },
-                        )
-                        .map_err(|e| Error::msg(format!("回传 root 梯度失败: {e}")))?;
-                    } else {
-                        write_frame(
-                            &mut root_writer,
-                            &Msg::Grad {
-                                round: done.round,
-                                work_id: done.work_id,
-                                weights_version: done.weights_version,
-                                count: done.count as u32,
-                                loss_sum: done.loss_sum,
-                                grads: root_grads.clone(),
-                            },
-                        )
-                        .map_err(|e| Error::msg(format!("回传 root 梯度失败: {e}")))?;
-                    }
+                    root_grads = done.grads.clone();
+                    send_root_grad(&mut root_writer, opts.quantize, &done, &root_grads)?;
                 }
             }
             Ok(Event::Hello { key, name, tx, kick }) => {
@@ -440,6 +422,43 @@ fn snapshot(shared: &Arc<Shared>) -> Vec<(u64, Sender<Msg>, String, u32)> {
         .collect();
     out.sort_by_key(|(k, _, _, _)| *k);
     out
+}
+
+fn send_root_grad(
+    writer: &mut TcpStream,
+    quantize: bool,
+    done: &Pending,
+    grads: &[f32],
+) -> Result<()> {
+    if quantize {
+        let (q, scale) = quantize_grads(grads);
+        write_frame(
+            writer,
+            &Msg::GradQ {
+                round: done.round,
+                work_id: done.work_id,
+                weights_version: done.weights_version,
+                count: done.count as u32,
+                loss_sum: done.loss_sum,
+                scale,
+                grads: q,
+            },
+        )
+        .map_err(|e| Error::msg(format!("回传 root 梯度失败: {e}")))
+    } else {
+        write_frame(
+            writer,
+            &Msg::Grad {
+                round: done.round,
+                work_id: done.work_id,
+                weights_version: done.weights_version,
+                count: done.count as u32,
+                loss_sum: done.loss_sum,
+                grads: grads.to_vec(),
+            },
+        )
+        .map_err(|e| Error::msg(format!("回传 root 梯度失败: {e}")))
+    }
 }
 
 fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {

@@ -87,6 +87,7 @@ fn session(opts: &WorkerOptions, backend: &mut Backend) -> Result<End> {
     let stream = TcpStream::connect(&opts.master)
         .map_err(|e| Error::msg(format!("连接 {} 失败: {e}", opts.master)))?;
     stream.set_nodelay(true).ok();
+    stream.set_nodelay(true).ok();
     stream.set_read_timeout(Some(Duration::from_secs(300)))?;
     stream.set_write_timeout(Some(Duration::from_secs(60)))?;
     let mut writer = stream
