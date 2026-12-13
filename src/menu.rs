@@ -263,7 +263,7 @@ pub fn run() -> Result<()> {
                 println!("    1) 新模型（MLP）");
                 println!("    2) 断点续训");
                 println!("    3) 微调（载入权重 + 低学习率）");
-                println!("    4) Transformer LM 训练（CPU/GPU 自动）");
+                println!("    4) Transformer LM 训练（CPU/GPU 手动权重）");
                 println!("    5) 纯 GPU 训练（AMD/OpenCL 云卡，需 gpu-check 通过）");
                 let sub = prompt("请选择", "1")?;
                 match sub.trim() {
@@ -712,9 +712,9 @@ fn menu_corpus_info(cfg: &mut Cfg) -> Result<()> {
 
 fn menu_lm_train(cfg: &mut Cfg, gpu_only: bool) -> Result<()> {
     if gpu_only {
-        println!("\n-- Transformer LM · 纯 GPU 训练（AMD/OpenCL 云卡） --");
+        println!("\n-- Transformer LM · 纯 GPU 训练（ROCm/CUDA，全部权重在 GPU） --");
     } else {
-        println!("\n-- Transformer LM 训练（CPU P1 reference） --");
+        println!("\n-- Transformer LM 训练（CPU/GPU 混合，手动权重） --");
     }
     let bpe = prompt("BPE 模型", &cfg.get("bpe", "runs/corpus.bpe"))?;
     let data = prompt("token 语料", &cfg.get("token_data", "runs/corpus.bin"))?;
@@ -732,6 +732,25 @@ fn menu_lm_train(cfg: &mut Cfg, gpu_only: bool) -> Result<()> {
     let lr = prompt_f32("lr", 0.0003)?;
     let warmup = prompt_u64("warmup step", 50)?;
     let save_every = prompt_u64("每多少 step 保存", 200)?;
+    if !gpu_only {
+        let cpu_pct = prompt("CPU 权重 %（0-100，回车=自动；例 5 = CPU5%/GPU95%）", "auto")?;
+        if cpu_pct != "auto" {
+            let pct: i32 = cpu_pct.parse().unwrap_or(-1);
+            if !(0..=100).contains(&pct) {
+                return Err(crate::error::Error::msg("CPU 权重必须是 0-100 的整数"));
+            }
+            if pct >= 100 {
+                std::env::remove_var("MFO_GPU_TRANSFORMER");
+                std::env::set_var("MFO_GPU_SPLIT", "0");
+                println!("权重: CPU 100% / GPU 0%（纯 CPU）");
+            } else {
+                std::env::set_var("MFO_GPU_TRANSFORMER", "1");
+                let gpu = ((100 - pct) as f32) / 100.0;
+                std::env::set_var("MFO_GPU_SPLIT", format!("{gpu:.4}"));
+                println!("权重: CPU {pct}% / GPU {:.0}%", 100.0 - pct as f32);
+            }
+        }
+    }
     let mut args = vec![
         "--bpe".into(),
         bpe.clone(),
