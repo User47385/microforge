@@ -3152,7 +3152,11 @@ impl Ctx {
             &mut sc as *mut f32 as *mut c_void,
             &mut pad as *mut i32 as *mut c_void,
         ];
+        if std::env::var_os("MFO_GPU_TRACE").is_some() {
+            eprintln!("[hip] attn_bwd_a launch b={b} t={t} cap={cap} d={d} nh={nh} hd={hd}");
+        }
         self.launch_raw("attn_bwd_a", &mut args_a, (b * t * nh) as u32, 256)?;
+        self.sync().map_err(|e| Error::msg(format!("attn_bwd_a sync: {e}")))?;
         let mut dkp = dk; let mut dvp = dv;
         let mut args_b: [*mut c_void; 17] = [
             &mut qp as *mut *mut c_void as *mut c_void,
@@ -3173,8 +3177,11 @@ impl Ctx {
             &mut sc as *mut f32 as *mut c_void,
             &mut pad as *mut i32 as *mut c_void,
         ];
+        if std::env::var_os("MFO_GPU_TRACE").is_some() {
+            eprintln!("[hip] attn_bwd_b launch b={b} t={t} cap={cap} d={d} nh={nh} hd={hd}");
+        }
         self.launch_raw("attn_bwd_b", &mut args_b, (b * t * nh) as u32, 256)?;
-        self.sync()
+        self.sync().map_err(|e| Error::msg(format!("attn_bwd_b sync: {e}")))
     }
 
     unsafe fn rope_dev(
