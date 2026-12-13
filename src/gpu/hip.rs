@@ -842,6 +842,7 @@ impl Ctx {
         };
         let alpha = 1.0f32;
         let beta = if add { 1.0f32 } else { 0.0f32 };
+        let t0 = std::time::Instant::now();
         let st = (blas.sgemm)(
             blas.handle,
             op_a,
@@ -858,6 +859,15 @@ impl Ctx {
             pc as *mut c_void,
             n as i32,
         );
+        if std::env::var_os("MFO_GPU_TRACE").is_some() {
+            eprintln!(
+                "[hip] blas {kind} m={m} n={n} k={k} add={add} status={st} {:?}",
+                t0.elapsed()
+            );
+        }
+        if st != 0 {
+            eprintln!("[hip] hipBLAS {kind} m={m} n={n} k={k} 失败 status={st}，退回手写 kernel");
+        }
         Some(st == 0)
     }
 
@@ -2890,10 +2900,14 @@ pub(crate) fn ffn_forward(
                 &mut eps as *mut f32 as *mut c_void,
                 &mut pad as *mut i32 as *mut c_void,
             ];
+            let t0 = std::time::Instant::now();
             c.launch_raw("rmsnorm_fwd_k", &mut args, n as u32, 128)?;
             c.sync()?;
+            let t_norm = t0.elapsed();
+            let t1 = std::time::Instant::now();
             c.gemm_dev3("gemm_nt", n, f, d, cache.layers[l].xn2, w1d, cache.layers[l].gate, false)?;
             c.gemm_dev3("gemm_nt", n, f, d, cache.layers[l].xn2, w3d, cache.layers[l].up, false)?;
+            let t_w13 = t1.elapsed();
             let total = n * f;
             let mut gp2 = cache.layers[l].gate;
             let mut up2 = cache.layers[l].up;
@@ -2905,11 +2919,22 @@ pub(crate) fn ffn_forward(
                 &mut hp as *mut *mut c_void as *mut c_void,
                 &mut nn as *mut i64 as *mut c_void,
             ];
+            let t2 = std::time::Instant::now();
             c.launch_raw("silu_mul_k", &mut sargs, ((total as u64 + 255) / 256).min(4096) as u32, 256)?;
             c.sync()?;
+            let t_silu = t2.elapsed();
+            let t3 = std::time::Instant::now();
             c.up(od, xmid)?;
             c.gemm_dev3("gemm_nt", n, d, f, cache.layers[l].h, w2d, od, true)?;
+            let t_w2 = t3.elapsed();
+            let t4 = std::time::Instant::now();
             c.down(od, out)?;
+            if std::env::var_os("MFO_TIME").is_some() {
+                eprintln!(
+                    "[time] ffn-dev L{l}: norm {:?} w13 {:?} silu {:?} w2 {:?} down {:?}",
+                    t_norm, t_w13, t_silu, t_w2, t4.elapsed()
+                );
+            }
             let _ = pad;
             Ok(())
         })();
