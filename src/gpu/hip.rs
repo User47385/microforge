@@ -89,6 +89,77 @@ struct Rtc {
     destroy: FnDestroy,
 }
 
+pub(crate) type FnBlasCreate = unsafe extern "C" fn(*mut *mut c_void) -> i32;
+type FnBlasSgemm = unsafe extern "C" fn(
+    *mut c_void,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    *const f32,
+    *const c_void,
+    i32,
+    *const c_void,
+    i32,
+    *const f32,
+    *mut c_void,
+    i32,
+) -> i32;
+
+struct Blas {
+    _lib: LibHandle,
+    handle: *mut c_void,
+    sgemm: FnBlasSgemm,
+}
+unsafe impl Send for Blas {}
+unsafe impl Sync for Blas {}
+
+fn blas_candidates() -> Vec<String> {
+    let mut v = Vec::new();
+    if let Ok(p) = std::env::var("MFO_HIPBLAS_LIB") {
+        v.push(p);
+    }
+    for root in ["/opt/rocm", "/opt/rocm-7.2.4"] {
+        v.push(format!("{root}/lib/libhipblas.so"));
+        v.push(format!("{root}/lib/libhipblas.so.3"));
+    }
+    for n in ["libhipblas.so", "libhipblas.so.3"] {
+        v.push(n.into());
+    }
+    v
+}
+
+fn load_blas() -> Option<Blas> {
+    for cand in blas_candidates() {
+        let lib = match LibHandle::open(&cand) {
+            Some(l) => l,
+            None => continue,
+        };
+        let create: FnBlasCreate = unsafe {
+            std::mem::transmute(match lib.symbol("hipblasCreate") {
+                Some(p) => p,
+                None => continue,
+            })
+        };
+        let sgemm: FnBlasSgemm = unsafe {
+            std::mem::transmute(match lib.symbol("hipblasSgemm") {
+                Some(p) => p,
+                None => continue,
+            })
+        };
+        let mut handle: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            if create(&mut handle) != 0 || handle.is_null() {
+                continue;
+            }
+        }
+        eprintln!("HIP 大 GEMM: hipBLAS 已启用");
+        return Some(Blas { _lib: lib, handle, sgemm });
+    }
+    None
+}
+
 pub(crate) const SRC: &str = r#"#include <hip/hip_runtime.h>
 #define TS 16
 #define BM 64
@@ -427,6 +498,7 @@ struct Ctx {
     free: RefCell<Vec<(*mut c_void, usize)>>,
     name: String,
     arch: String,
+    blas: Option<Blas>,
 }
 
 unsafe impl Send for Ctx {}
@@ -671,6 +743,7 @@ impl Ctx {
                     free: RefCell::new(Vec::new()),
                     name,
                     arch,
+                    blas: load_blas(),
                 });
             }
         }
@@ -755,8 +828,46 @@ impl Ctx {
         }
     }
 
+    unsafe fn blas_gemm(&self, kind: &'static str, m: usize, n: usize, k: usize,
+                        pa: *mut c_void, pb: *mut c_void, pc: *mut c_void, add: bool) -> Option<bool> {
+        let blas = self.blas.as_ref()?;
+        let (op_a, op_b, lda, ldb, ap, bp) = match kind {
+            // C_row[m,n] = A_row[m,k] * B_row[n,k]^T
+            "gemm_nt" => (1i32, 0i32, k, k, pb, pa),
+            // C_row[m,n] = A_row[m,k] * B_row[k,n]
+            "gemm_nn" => (0i32, 0i32, n, k, pb, pa),
+            // C_row[m,n] = A_row[k,m]^T * B_row[k,n]
+            "gemm_tn" => (0i32, 1i32, n, m, pb, pa),
+            _ => return Some(false),
+        };
+        let alpha = 1.0f32;
+        let beta = if add { 1.0f32 } else { 0.0f32 };
+        let st = (blas.sgemm)(
+            blas.handle,
+            op_a,
+            op_b,
+            n as i32,
+            m as i32,
+            k as i32,
+            &alpha,
+            ap as *const c_void,
+            lda as i32,
+            bp as *const c_void,
+            ldb as i32,
+            &beta,
+            pc as *mut c_void,
+            n as i32,
+        );
+        Some(st == 0)
+    }
+
     unsafe fn enqueue(&self, kind: &'static str, m: usize, n: usize, k: usize,
                       pa: *mut c_void, pb: *mut c_void, pc: *mut c_void, add: bool) -> Result<()> {
+        if m * n * k >= 1_000_000 {
+            if let Some(true) = self.blas_gemm(kind, m, n, k, pa, pb, pc, add) {
+                return Ok(());
+            }
+        }
         let f = self.kernel(kind)?;
         let mut p_m = m as i32;
         let mut p_n = n as i32;
@@ -3192,7 +3303,17 @@ pub(crate) fn attention_backward_resident(
         c.release(sib, t * (hd / 2) * 4);
         res
     });
-    r.and_then(|x| x.ok()).is_some()
+    match r {
+        Some(Ok(())) => true,
+        Some(Err(e)) => {
+            eprintln!("attention device 反向内部错误: {e}");
+            false
+        }
+        None => {
+            eprintln!("attention device 反向: HIP context 不可用");
+            false
+        }
+    }
 }
 
 /// End-to-end resident training equivalence check on a tiny model.
