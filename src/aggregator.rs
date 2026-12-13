@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -14,6 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::backend::{Backend, Device};
+use crate::dataset::Dataset;
 use crate::error::{Error, Result};
 use crate::mlp::Mlp;
 use crate::protocol::{
@@ -34,6 +36,8 @@ pub struct AggOptions {
     pub timeout_ms: u64,
     pub quantize: bool,
     pub quantize_weights: bool,
+    /// Local dataset copy, used for the fallback compute and WorkIdx mode.
+    pub data: Option<PathBuf>,
 }
 
 struct LocalWorker {
@@ -97,6 +101,10 @@ pub fn run(opts: &AggOptions) -> Result<()> {
         "[agg {}] root {}  bind {}  max-workers {}  lanes {}",
         opts.id, opts.root, opts.bind, opts.max_workers, opts.lanes
     );
+    let local_ds: Option<Dataset> = match &opts.data {
+        Some(p) => Some(Dataset::load(p)?),
+        None => None,
+    };
     let mut backend = Backend::new(opts.device, opts.lanes)?;
     let (ev_tx, ev_rx) = mpsc::channel();
     let shared = Arc::new(Shared {
@@ -202,6 +210,60 @@ pub fn run(opts: &AggOptions) -> Result<()> {
                                 &done,
                                 &done.grads,
                             )?;
+                        }
+                    }
+                    Msg::WorkIdx {
+                        round,
+                        work_id,
+                        weights_version,
+                        digest,
+                        sizes,
+                        weights,
+                        scale,
+                        delta,
+                        indices,
+                    } => {
+                        let current_sizes: Vec<usize> =
+                            sizes.iter().map(|&x| x as usize).collect();
+                        let old_weights = std::mem::take(&mut current_weights);
+                        let prev = if old_weights.is_empty() {
+                            None
+                        } else {
+                            Some(old_weights.clone())
+                        };
+                        current_weights = if weights.is_empty() {
+                            let mut w = old_weights;
+                            if w.len() != delta.len() {
+                                return Err(Error::msg("WorkIdx delta 长度不符"));
+                            }
+                            for (a, &q) in w.iter_mut().zip(delta.iter()) {
+                                *a += q as f32 * scale;
+                            }
+                            w
+                        } else {
+                            weights
+                        };
+                        let _ = digest;
+                        let _ = weights_version;
+                        let old_weights = prev;
+                        pending = Some(dispatch_root_work_idx(
+                            &shared,
+                            &mut backend,
+                            local_ds.as_ref(),
+                            round,
+                            work_id,
+                            weights_version,
+                            digest,
+                            &current_sizes,
+                            &current_weights,
+                            old_weights.as_deref(),
+                            indices,
+                            opts.timeout_ms,
+                            opts.quantize_weights,
+                        )?);
+                        if pending.as_ref().is_some_and(|p| p.remaining.is_empty()) {
+                            let done = pending.take().unwrap();
+                            send_root_grad(&mut root_writer, opts.quantize, &done, &done.grads)?;
                         }
                     }
                     other => {
@@ -424,6 +486,110 @@ fn snapshot(shared: &Arc<Shared>) -> Vec<(u64, Sender<Msg>, String, u32)> {
     out
 }
 
+fn dispatch_root_work_idx(
+    shared: &Arc<Shared>,
+    backend: &mut Backend,
+    local_ds: Option<&Dataset>,
+    round: u64,
+    work_id: u64,
+    weights_version: u32,
+    digest: u32,
+    sizes: &[usize],
+    weights: &[f32],
+    prev_weights: Option<&[f32]>,
+    indices: Vec<u32>,
+    timeout_ms: u64,
+    quantize_weights: bool,
+) -> Result<Pending> {
+    let mut out = Pending {
+        round,
+        work_id,
+        weights_version,
+        count: 0,
+        loss_sum: 0.0,
+        grads: vec![0.0; weights.len()],
+        remaining: HashMap::new(),
+        deadline: Instant::now() + Duration::from_millis(timeout_ms.max(5000)),
+    };
+    let active = snapshot(shared);
+    let count = indices.len();
+    let mut chunks = active.len().min(count).max(1);
+    chunks = chunks.min(count.max(1));
+    let base = count / chunks;
+    let rem = count % chunks;
+    let mut pos = 0usize;
+    for (i, (key, tx, _name, last_version)) in active.iter().take(chunks).enumerate() {
+        let n = base + usize::from(i < rem);
+        if n == 0 { continue; }
+        let part = indices[pos..pos + n].to_vec();
+        let use_delta = quantize_weights
+            && last_version.wrapping_add(1) == weights_version
+            && prev_weights.map(|p| p.len() == weights.len()).unwrap_or(false);
+        let msg = if use_delta {
+            let prev = prev_weights.expect("delta");
+            let mut delta = vec![0.0f32; weights.len()];
+            for i in 0..weights.len() {
+                delta[i] = weights[i] - prev[i];
+            }
+            let (q, scale) = quantize_delta(&delta);
+            Msg::WorkIdx {
+                round,
+                work_id,
+                weights_version,
+                digest,
+                sizes: sizes.iter().map(|&x| x as u32).collect(),
+                weights: Vec::new(),
+                scale,
+                delta: q,
+                indices: part,
+            }
+        } else {
+            Msg::WorkIdx {
+                round,
+                work_id,
+                weights_version,
+                digest,
+                sizes: sizes.iter().map(|&x| x as u32).collect(),
+                weights: weights.to_vec(),
+                scale: 0.0,
+                delta: Vec::new(),
+                indices: part,
+            }
+        };
+        if tx.send(msg).is_ok() {
+            *out.remaining.entry(*key).or_insert(0) += 1;
+            if let Some(w) = shared.workers.lock().unwrap().get_mut(key) {
+                w.busy = true;
+                w.last_version = weights_version;
+            }
+        } else {
+            shared.workers.lock().unwrap().remove(key);
+        }
+        pos += n;
+    }
+    if pos < indices.len() {
+        let Some(ds) = local_ds else {
+            return Err(Error::msg("WorkIdx 有剩余样本但 aggregator 未配置 --data"));
+        };
+        let net = Mlp::from_params(sizes, weights.to_vec())?;
+        let rest: Vec<usize> = indices[pos..].iter().map(|&i| i as usize).collect();
+        let samples = ds.pack_indices(&rest);
+        let (g, loss, got) = backend.compute_packed(
+            &net,
+            &samples,
+            ds.feature_dim,
+            ds.target_dim,
+            rest.len(),
+        )?;
+        for (a, b) in out.grads.iter_mut().zip(g.iter()) {
+            *a += *b;
+        }
+        out.loss_sum += loss;
+        out.count += got;
+    }
+    Ok(out)
+}
+
 fn send_root_grad(
     writer: &mut TcpStream,
     quantize: bool,
@@ -573,7 +739,7 @@ fn root_reader(stream: TcpStream, tx: Sender<Event>) {
                 let _ = tx.send(Event::RootErr(format!("root 拒绝: {msg}")));
                 return;
             }
-            Ok(msg @ Msg::Work { .. }) => {
+            Ok(msg @ (Msg::Work { .. } | Msg::WorkIdx { .. })) => {
                 let _ = tx.send(Event::RootWork(msg));
             }
             Ok(_) => {}

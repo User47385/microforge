@@ -64,6 +64,8 @@ pub struct ServeOptions {
     pub device: Device,
     /// Hard cap on simultaneously connected workers (default 16384).
     pub max_workers: usize,
+    /// Send dataset indices instead of packed samples (workers need local --data).
+    pub index_work: bool,
 }
 
 impl ServeOptions {
@@ -371,18 +373,32 @@ fn run_training(
                     let (k, n, t) = &active[i];
                     (*k, n.clone(), t.clone())
                 };
-                let samples = ds.pack_indices(chunk);
-                let msg = Msg::Work {
-                    round: round_no,
-                    work_id,
-                    weights_version,
-                    digest,
-                    sizes: net.sizes.iter().map(|&s| s as u32).collect(),
-                    weights: net.params.clone(),
-                    count: chunk.len() as u32,
-                    feat_dim: ds.feature_dim as u32,
-                    target_dim: ds.target_dim as u32,
-                    samples,
+                let msg = if opts.index_work {
+                    Msg::WorkIdx {
+                        round: round_no,
+                        work_id,
+                        weights_version,
+                        digest,
+                        sizes: net.sizes.iter().map(|&s| s as u32).collect(),
+                        weights: net.params.clone(),
+                        scale: 0.0,
+                        delta: Vec::new(),
+                        indices: chunk.iter().map(|&i| i as u32).collect(),
+                    }
+                } else {
+                    let samples = ds.pack_indices(chunk);
+                    Msg::Work {
+                        round: round_no,
+                        work_id,
+                        weights_version,
+                        digest,
+                        sizes: net.sizes.iter().map(|&s| s as u32).collect(),
+                        weights: net.params.clone(),
+                        count: chunk.len() as u32,
+                        feat_dim: ds.feature_dim as u32,
+                        target_dim: ds.target_dim as u32,
+                        samples,
+                    }
                 };
                 match tx.send(msg) {
                     Ok(()) => {

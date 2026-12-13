@@ -332,6 +332,7 @@ fn cmd_aggregator(args: &[String]) -> Result<()> {
         timeout_ms: a.u64_or("timeout-ms", 30_000)?,
         quantize: a.flag("quantize"),
         quantize_weights: !a.flag("no-weight-delta"),
+        data: a.get("data").map(PathBuf::from),
     };
     crate::aggregator::run(&opts)
 }
@@ -371,6 +372,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         wait_secs: a.u64_or("wait-secs", 30)?,
         device: parse_device(&a)?,
         max_workers: a.usize_or("max-workers", 16_384)?,
+        index_work: a.flag("index-work"),
     };
     serve(&opts)
 }
@@ -386,6 +388,7 @@ fn cmd_worker(args: &[String]) -> Result<()> {
         max_retries: a.u64_or("max-retries", 0)? as u32,
         device: parse_device(&a)?,
         quantize: a.flag("quantize"),
+        data: a.get("data").map(PathBuf::from),
     };
     worker_run(&opts)
 }

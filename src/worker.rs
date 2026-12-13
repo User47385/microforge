@@ -6,9 +6,11 @@
 //! its CRC digest, so back-to-back work does not rebuild the net.
 
 use std::net::TcpStream;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::backend::{Backend, Device};
+use crate::dataset::Dataset;
 use crate::error::{Error, Result};
 use crate::mlp::Mlp;
 use crate::protocol::{quantize_grads, weights_digest, write_frame, FrameReader, Msg, PROTO_VERSION};
@@ -23,6 +25,8 @@ pub struct WorkerOptions {
     pub max_retries: u32,
     pub device: Device,
     pub quantize: bool,
+    /// Local copy of the shared dataset (enables WorkIdx / index-only rounds).
+    pub data: Option<PathBuf>,
 }
 
 enum End {
@@ -42,12 +46,25 @@ pub fn run(opts: &WorkerOptions) -> Result<()> {
         opts.lanes,
         std::process::id()
     );
+    let local_ds: Option<Dataset> = match &opts.data {
+        Some(p) => {
+            let ds = Dataset::load(p)?;
+            println!(
+                "[worker {}] 本地数据集 {}: {} 样本",
+                opts.id,
+                p.display(),
+                ds.count
+            );
+            Some(ds)
+        }
+        None => None,
+    };
     let mut backend = Backend::new(opts.device, opts.lanes)?;
     println!("[worker {}] 计算设备: {}", opts.id, backend.describe());
     let mut attempts = 0u32;
     loop {
         let started = Instant::now();
-        match session(opts, &mut backend) {
+        match session(opts, &mut backend, &local_ds) {
             Ok(End::Shutdown) => {
                 println!("[worker {}] master 已结束训练，退出", opts.id);
                 return Ok(());
@@ -83,7 +100,7 @@ pub fn run(opts: &WorkerOptions) -> Result<()> {
     }
 }
 
-fn session(opts: &WorkerOptions, backend: &mut Backend) -> Result<End> {
+fn session(opts: &WorkerOptions, backend: &mut Backend, local_ds: &Option<Dataset>) -> Result<End> {
     let stream = TcpStream::connect(&opts.master)
         .map_err(|e| Error::msg(format!("连接 {} 失败: {e}", opts.master)))?;
     stream.set_nodelay(true).ok();
@@ -325,6 +342,103 @@ fn session(opts: &WorkerOptions, backend: &mut Backend) -> Result<End> {
                 if works <= 3 || works.is_multiple_of(10) {
                     println!(
                         "[worker {}] round {} work {} (delta): {} 样本, loss {:.6}, {:.1?}",
+                        opts.id,
+                        round,
+                        work_id,
+                        got,
+                        (loss_sum / got as f64) as f32,
+                        t0.elapsed()
+                    );
+                }
+            }
+            Ok(Msg::WorkIdx {
+                round,
+                work_id,
+                weights_version,
+                digest,
+                sizes,
+                weights,
+                scale,
+                delta,
+                indices,
+            }) => {
+                let t0 = Instant::now();
+                let Some(ds) = local_ds.as_ref() else {
+                    let _ = write_frame(
+                        &mut writer,
+                        &Msg::Error {
+                            code: 7,
+                            msg: "收到 WorkIdx 但 worker 未配置 --data".into(),
+                        },
+                    );
+                    return Err(Error::msg("WorkIdx 需要 worker --data"));
+                };
+                let sizes: Vec<usize> = sizes.iter().map(|&s| s as usize).collect();
+                if sizes.len() < 2
+                    || sizes[0] != ds.feature_dim
+                    || sizes[sizes.len() - 1] != ds.target_dim
+                {
+                    return Err(Error::msg("WorkIdx 网络结构与本地数据集维度不一致"));
+                }
+                if indices.iter().any(|&i| i as usize >= ds.count) {
+                    return Err(Error::msg("WorkIdx 索引越界"));
+                }
+                let weights = if !weights.is_empty() {
+                    if weights_digest(&weights) != digest {
+                        return Err(Error::msg("WorkIdx 权重摘要不匹配"));
+                    }
+                    cached_weights = Some((weights_version, weights.clone()));
+                    weights
+                } else {
+                    let Some((ver, wref)) = cached_weights.as_mut() else {
+                        return Err(Error::msg("WorkIdx delta 前没有完整权重"));
+                    };
+                    if *ver + 1 != weights_version || wref.len() != delta.len() {
+                        return Err(Error::msg("WorkIdx delta 版本不连续"));
+                    }
+                    for (w, &q) in wref.iter_mut().zip(delta.iter()) {
+                        *w += q as f32 * scale;
+                    }
+                    *ver = weights_version;
+                    wref.clone()
+                };
+                let samples = ds.pack_indices(&indices.iter().map(|&i| i as usize).collect::<Vec<_>>());
+                let count = indices.len();
+                let net = Mlp::from_params(&sizes, weights)?;
+                let (grads, loss_sum, got) = backend.compute_packed(
+                    &net,
+                    &samples,
+                    ds.feature_dim,
+                    ds.target_dim,
+                    count,
+                )?;
+                let reply = if opts.quantize {
+                    let (q, scale) = quantize_grads(&grads);
+                    Msg::GradQ {
+                        round,
+                        work_id,
+                        weights_version,
+                        count: got as u32,
+                        loss_sum,
+                        scale,
+                        grads: q,
+                    }
+                } else {
+                    Msg::Grad {
+                        round,
+                        work_id,
+                        weights_version,
+                        count: got as u32,
+                        loss_sum,
+                        grads,
+                    }
+                };
+                write_frame(&mut writer, &reply)
+                    .map_err(|e| Error::msg(format!("回传梯度失败: {e}")))?;
+                works += 1;
+                if works <= 3 || works.is_multiple_of(10) {
+                    println!(
+                        "[worker {}] round {} work {} (idx): {} 样本, loss {:.6}, {:.1?}",
                         opts.id,
                         round,
                         work_id,

@@ -50,6 +50,7 @@ pub const T_SHUTDOWN: u16 = 9;
 pub const T_ERROR: u16 = 10;
 pub const T_GRAD_Q: u16 = 11;
 pub const T_WORK_Q: u16 = 12;
+pub const T_WORK_IDX: u16 = 13;
 
 #[derive(Clone, Debug)]
 pub enum Msg {
@@ -96,6 +97,19 @@ pub enum Msg {
         count: u32,
         loss_sum: f64,
         grads: Vec<f32>,
+    },
+    /// Full weights plus dataset indices; the worker packs samples from its
+    /// local copy of the dataset (shared file / network filesystem).
+    WorkIdx {
+        round: u64,
+        work_id: u64,
+        weights_version: u32,
+        digest: u32,
+        sizes: Vec<u32>,
+        weights: Vec<f32>,
+        scale: f32,
+        delta: Vec<i8>,
+        indices: Vec<u32>,
     },
     /// Quantized weight delta (int8, one global scale), applied to the
     /// worker's persistent copy of the weights.
@@ -147,6 +161,7 @@ impl Msg {
             Msg::Grad { .. } => T_GRAD,
             Msg::GradQ { .. } => T_GRAD_Q,
             Msg::WorkQ { .. } => T_WORK_Q,
+            Msg::WorkIdx { .. } => T_WORK_IDX,
             Msg::Ping { .. } => T_PING,
             Msg::Pong { .. } => T_PONG,
             Msg::Bye { .. } => T_BYE,
@@ -164,6 +179,7 @@ impl Msg {
             Msg::Grad { .. } => "Grad",
             Msg::GradQ { .. } => "GradQ",
             Msg::WorkQ { .. } => "WorkQ",
+            Msg::WorkIdx { .. } => "WorkIdx",
             Msg::Ping { .. } => "Ping",
             Msg::Pong { .. } => "Pong",
             Msg::Bye { .. } => "Bye",
@@ -560,6 +576,27 @@ fn encode(msg: &Msg) -> Vec<u8> {
             e.f64(*loss_sum);
             e.f32s(grads);
         }
+        Msg::WorkIdx {
+            round,
+            work_id,
+            weights_version,
+            digest,
+            sizes,
+            weights,
+            scale,
+            delta,
+            indices,
+        } => {
+            e.u64(*round);
+            e.u64(*work_id);
+            e.u32(*weights_version);
+            e.u32(*digest);
+            e.u32s(sizes);
+            e.f32s(weights);
+            e.f32(*scale);
+            e.i8s(delta);
+            e.u32s(indices);
+        }
         Msg::WorkQ {
             round,
             work_id,
@@ -651,6 +688,17 @@ fn decode(type_id: u16, buf: &[u8]) -> std::result::Result<Msg, String> {
             count: d.u32()?,
             loss_sum: d.f64()?,
             grads: d.f32s()?,
+        },
+        T_WORK_IDX => Msg::WorkIdx {
+            round: d.u64()?,
+            work_id: d.u64()?,
+            weights_version: d.u32()?,
+            digest: d.u32()?,
+            sizes: d.u32s()?,
+            weights: d.f32s()?,
+            scale: d.f32()?,
+            delta: d.i8s()?,
+            indices: d.u32s()?,
         },
         T_WORK_Q => Msg::WorkQ {
             round: d.u64()?,
@@ -794,6 +842,17 @@ mod tests {
             loss_sum: 0.125,
             scale: 0.5,
             grads: vec![1, -2, 3],
+        });
+        roundtrip(Msg::WorkIdx {
+            round: 13,
+            work_id: 101,
+            weights_version: 7,
+            digest: 0x1234_5678,
+            sizes: vec![4, 8, 3],
+            weights: vec![0.5, -0.25, 1.0],
+            scale: 0.125,
+            delta: vec![1, -1, 2],
+            indices: vec![0, 3, 7],
         });
         roundtrip(Msg::Ping { nonce: 42 });
         roundtrip(Msg::Pong { nonce: 42 });

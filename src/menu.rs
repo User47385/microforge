@@ -602,6 +602,7 @@ fn menu_serve(cfg: &mut Cfg) -> Result<()> {
         wait_secs,
         device,
         max_workers: 16_384,
+        index_work: false,
     };
     cfg.set("data", data.to_string_lossy().to_string());
     cfg.set("device", device_s);
@@ -624,6 +625,7 @@ fn menu_aggregator(_cfg: &mut Cfg) -> Result<()> {
     let max_workers = prompt_usize("本机最多 worker 数", 512)?;
     let lanes = prompt_usize("本地计算线程", 2)?;
     let token = prompt("集群 token", "")?;
+    let data_s = prompt("本地数据集路径（留空=不启用 index 兜底）", "")?;
     let device_s = prompt("计算设备 [cpu/gpu:0/auto]", "cpu")?;
     let opts = crate::aggregator::AggOptions {
         root,
@@ -636,6 +638,7 @@ fn menu_aggregator(_cfg: &mut Cfg) -> Result<()> {
         timeout_ms: 30_000,
         quantize: true,
         quantize_weights: true,
+        data: if data_s.trim().is_empty() { None } else { Some(std::path::PathBuf::from(data_s)) },
     };
     crate::aggregator::run(&opts)
 }
@@ -649,6 +652,7 @@ fn menu_worker(cfg: &mut Cfg) -> Result<()> {
     )?;
     let lanes = prompt_usize("本机计算线程（lanes）", 4)?;
     let token = prompt("集群 token（留空=不校验）", &cfg.get("token", ""))?;
+    let data_s = prompt("本地数据集路径（留空=不启用 index 模式）", &cfg.get("data", ""))?;
     let device_s = prompt("计算设备 [cpu/gpu:0/musa:0/auto]", &cfg.get("device", "cpu"))?;
     let device = Device::parse(&device_s)?;
     cfg.set("master", master.clone());
@@ -661,6 +665,7 @@ fn menu_worker(cfg: &mut Cfg) -> Result<()> {
         max_retries: 0,
         device,
         quantize: false,
+        data: if data_s.trim().is_empty() { None } else { Some(std::path::PathBuf::from(data_s)) },
     })
 }
 
