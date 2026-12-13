@@ -330,6 +330,8 @@ fn cmd_aggregator(args: &[String]) -> Result<()> {
         lanes: a.usize_or("lanes", default_lanes())?,
         device: parse_device(&a)?,
         timeout_ms: a.u64_or("timeout-ms", 30_000)?,
+        quantize: a.flag("quantize"),
+        quantize_weights: !a.flag("no-weight-delta"),
     };
     crate::aggregator::run(&opts)
 }
@@ -383,6 +385,7 @@ fn cmd_worker(args: &[String]) -> Result<()> {
         token: a.str_or("token", ""),
         max_retries: a.u64_or("max-retries", 0)? as u32,
         device: parse_device(&a)?,
+        quantize: a.flag("quantize"),
     };
     worker_run(&opts)
 }

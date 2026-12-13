@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 use crate::backend::{Backend, Device};
 use crate::error::{Error, Result};
 use crate::mlp::Mlp;
-use crate::protocol::{write_frame, FrameReader, Msg, PROTO_VERSION};
+use crate::protocol::{
+    dequantize_grads, quantize_delta, quantize_grads, write_frame, FrameReader, Msg, PROTO_VERSION,
+};
 
 pub const MAX_WORKERS_PER_AGG: usize = 512;
 
@@ -30,6 +32,8 @@ pub struct AggOptions {
     pub lanes: usize,
     pub device: Device,
     pub timeout_ms: u64,
+    pub quantize: bool,
+    pub quantize_weights: bool,
 }
 
 struct LocalWorker {
@@ -38,6 +42,7 @@ struct LocalWorker {
     tx: Sender<Msg>,
     kick: TcpStream,
     busy: bool,
+    last_version: u32,
 }
 
 struct Shared {
@@ -165,9 +170,8 @@ pub fn run(opts: &AggOptions) -> Result<()> {
                     } => {
                         let current_sizes: Vec<usize> =
                             sizes.iter().map(|&x| x as usize).collect();
+                        let old_weights = std::mem::take(&mut current_weights);
                         current_weights = weights;
-                        let _ = digest;
-                        let _ = weights_version;
                         pending = Some(dispatch_root_work(
                             &shared,
                             &mut backend,
@@ -177,11 +181,17 @@ pub fn run(opts: &AggOptions) -> Result<()> {
                             digest,
                             &current_sizes,
                             &current_weights,
+                            if old_weights.is_empty() {
+                                None
+                            } else {
+                                Some(old_weights.as_slice())
+                            },
                             count as usize,
                             feat_dim as usize,
                             target_dim as usize,
                             samples,
                             opts.timeout_ms,
+                            opts.quantize_weights,
                         )?);
                     }
                     other => {
@@ -219,18 +229,35 @@ pub fn run(opts: &AggOptions) -> Result<()> {
                 if p.remaining.is_empty() {
                     let done = pending.take().unwrap();
                     root_grads = done.grads;
-                    write_frame(
-                        &mut root_writer,
-                        &Msg::Grad {
-                            round: done.round,
-                            work_id: done.work_id,
-                            weights_version: done.weights_version,
-                            count: done.count as u32,
-                            loss_sum: done.loss_sum,
-                            grads: root_grads.clone(),
-                        },
-                    )
-                    .map_err(|e| Error::msg(format!("回传 root 梯度失败: {e}")))?;
+                    if opts.quantize {
+                        let (q, scale) = quantize_grads(&root_grads);
+                        write_frame(
+                            &mut root_writer,
+                            &Msg::GradQ {
+                                round: done.round,
+                                work_id: done.work_id,
+                                weights_version: done.weights_version,
+                                count: done.count as u32,
+                                loss_sum: done.loss_sum,
+                                scale,
+                                grads: q,
+                            },
+                        )
+                        .map_err(|e| Error::msg(format!("回传 root 梯度失败: {e}")))?;
+                    } else {
+                        write_frame(
+                            &mut root_writer,
+                            &Msg::Grad {
+                                round: done.round,
+                                work_id: done.work_id,
+                                weights_version: done.weights_version,
+                                count: done.count as u32,
+                                loss_sum: done.loss_sum,
+                                grads: root_grads.clone(),
+                            },
+                        )
+                        .map_err(|e| Error::msg(format!("回传 root 梯度失败: {e}")))?;
+                    }
                 }
             }
             Ok(Event::Hello { key, name, tx, kick }) => {
@@ -251,6 +278,7 @@ pub fn run(opts: &AggOptions) -> Result<()> {
                             tx: tx.clone(),
                             kick,
                             busy: false,
+                            last_version: 0,
                         },
                     );
                     w.len() as u32
@@ -304,11 +332,13 @@ fn dispatch_root_work(
     digest: u32,
     sizes: &[usize],
     weights: &[f32],
+    prev_weights: Option<&[f32]>,
     count: usize,
     feat_dim: usize,
     target_dim: usize,
     samples: Vec<f32>,
     timeout_ms: u64,
+    quantize_weights: bool,
 ) -> Result<Pending> {
     let mut out = Pending {
         round,
@@ -327,28 +357,53 @@ fn dispatch_root_work(
     let base = count / chunks;
     let rem = count % chunks;
     let mut sample_pos = 0usize;
-    for (i, (key, tx, _name)) in active.iter().take(chunks).enumerate() {
+    for (i, (key, tx, _name, last_version)) in active.iter().take(chunks).enumerate() {
         let n = base + usize::from(i < rem);
         if n == 0 { continue; }
         let lo = sample_pos * stride;
         let hi = (sample_pos + n) * stride;
         let part = samples[lo..hi].to_vec();
-        let msg = Msg::Work {
-            round,
-            work_id,
-            weights_version,
-            digest,
-            sizes: sizes.iter().map(|&x| x as u32).collect(),
-            weights: weights.to_vec(),
-            count: n as u32,
-            feat_dim: feat_dim as u32,
-            target_dim: target_dim as u32,
-            samples: part,
+        let use_delta = quantize_weights
+            && last_version.wrapping_add(1) == weights_version
+            && prev_weights.map(|p| p.len() == weights.len()).unwrap_or(false);
+        let msg = if use_delta {
+            let prev = prev_weights.expect("delta");
+            let mut delta = vec![0.0f32; weights.len()];
+            for i in 0..weights.len() {
+                delta[i] = weights[i] - prev[i];
+            }
+            let (q, scale) = quantize_delta(&delta);
+            Msg::WorkQ {
+                round,
+                work_id,
+                weights_version,
+                sizes: sizes.iter().map(|&x| x as u32).collect(),
+                scale,
+                delta: q,
+                count: n as u32,
+                feat_dim: feat_dim as u32,
+                target_dim: target_dim as u32,
+                samples: part,
+            }
+        } else {
+            Msg::Work {
+                round,
+                work_id,
+                weights_version,
+                digest,
+                sizes: sizes.iter().map(|&x| x as u32).collect(),
+                weights: weights.to_vec(),
+                count: n as u32,
+                feat_dim: feat_dim as u32,
+                target_dim: target_dim as u32,
+                samples: part,
+            }
         };
         if tx.send(msg).is_ok() {
             *out.remaining.entry(*key).or_insert(0) += 1;
             if let Some(w) = shared.workers.lock().unwrap().get_mut(key) {
                 w.busy = true;
+                w.last_version = weights_version;
             }
         } else {
             shared.workers.lock().unwrap().remove(key);
@@ -375,15 +430,15 @@ fn dispatch_root_work(
     Ok(out)
 }
 
-fn snapshot(shared: &Arc<Shared>) -> Vec<(u64, Sender<Msg>, String)> {
-    let mut out: Vec<(u64, Sender<Msg>, String)> = shared
+fn snapshot(shared: &Arc<Shared>) -> Vec<(u64, Sender<Msg>, String, u32)> {
+    let mut out: Vec<(u64, Sender<Msg>, String, u32)> = shared
         .workers
         .lock()
         .unwrap()
         .values()
-        .map(|w| (w.key, w.tx.clone(), w.name.clone()))
+        .map(|w| (w.key, w.tx.clone(), w.name.clone(), w.last_version))
         .collect();
-    out.sort_by_key(|(k, _, _)| *k);
+    out.sort_by_key(|(k, _, _, _)| *k);
     out
 }
 
@@ -428,6 +483,25 @@ fn local_connection(stream: TcpStream, shared: Arc<Shared>) {
                     name: worker,
                     tx: tx.clone(),
                     kick,
+                });
+            }
+            Ok(Msg::GradQ {
+                round,
+                work_id,
+                weights_version,
+                count,
+                loss_sum,
+                scale,
+                grads,
+            }) => {
+                let _ = shared.events.send(Event::Grad {
+                    key,
+                    round,
+                    work_id,
+                    weights_version,
+                    count,
+                    loss_sum,
+                    grads: dequantize_grads(&grads, scale),
                 });
             }
             Ok(Msg::Grad { round, work_id, weights_version, count, loss_sum, grads }) => {

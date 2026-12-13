@@ -30,7 +30,7 @@ use crate::crc::{crc32_update, crc_f32s};
 use crate::error::Error;
 
 pub const MAGIC: [u8; 4] = *b"MFCP";
-pub const PROTO_VERSION: u16 = 1;
+pub const PROTO_VERSION: u16 = 2;
 /// 64 MiB payload cap.  A sample shard of e.g. 4096 x 784 f32 is ~12 MiB, so
 /// this is comfortably above normal batches while still bounding memory.
 pub const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
@@ -48,6 +48,8 @@ pub const T_PONG: u16 = 7;
 pub const T_BYE: u16 = 8;
 pub const T_SHUTDOWN: u16 = 9;
 pub const T_ERROR: u16 = 10;
+pub const T_GRAD_Q: u16 = 11;
+pub const T_WORK_Q: u16 = 12;
 
 #[derive(Clone, Debug)]
 pub enum Msg {
@@ -95,6 +97,30 @@ pub enum Msg {
         loss_sum: f64,
         grads: Vec<f32>,
     },
+    /// Quantized weight delta (int8, one global scale), applied to the
+    /// worker's persistent copy of the weights.
+    WorkQ {
+        round: u64,
+        work_id: u64,
+        weights_version: u32,
+        sizes: Vec<u32>,
+        scale: f32,
+        delta: Vec<i8>,
+        count: u32,
+        feat_dim: u32,
+        target_dim: u32,
+        samples: Vec<f32>,
+    },
+    /// Quantized gradient sum (int8, one global scale).
+    GradQ {
+        round: u64,
+        work_id: u64,
+        weights_version: u32,
+        count: u32,
+        loss_sum: f64,
+        scale: f32,
+        grads: Vec<i8>,
+    },
     Ping {
         nonce: u64,
     },
@@ -119,6 +145,8 @@ impl Msg {
             Msg::Reject { .. } => T_REJECT,
             Msg::Work { .. } => T_WORK,
             Msg::Grad { .. } => T_GRAD,
+            Msg::GradQ { .. } => T_GRAD_Q,
+            Msg::WorkQ { .. } => T_WORK_Q,
             Msg::Ping { .. } => T_PING,
             Msg::Pong { .. } => T_PONG,
             Msg::Bye { .. } => T_BYE,
@@ -134,6 +162,8 @@ impl Msg {
             Msg::Reject { .. } => "Reject",
             Msg::Work { .. } => "Work",
             Msg::Grad { .. } => "Grad",
+            Msg::GradQ { .. } => "GradQ",
+            Msg::WorkQ { .. } => "WorkQ",
             Msg::Ping { .. } => "Ping",
             Msg::Pong { .. } => "Pong",
             Msg::Bye { .. } => "Bye",
@@ -355,6 +385,11 @@ impl Enc {
             self.u32(x);
         }
     }
+    fn i8s(&mut self, v: &[i8]) {
+        self.u32(v.len() as u32);
+        self.buf.extend(v.iter().map(|&x| x as u8));
+    }
+
     fn f32s(&mut self, v: &[f32]) {
         self.u32(v.len() as u32);
         for &x in v {
@@ -427,6 +462,12 @@ impl<'a> Dec<'a> {
         }
         Ok(v)
     }
+    fn i8s(&mut self) -> std::result::Result<Vec<i8>, String> {
+        let n = self.u32()? as usize;
+        let b = self.take(n)?;
+        Ok(b.iter().map(|&x| x as i8).collect())
+    }
+
     fn f32s(&mut self) -> std::result::Result<Vec<f32>, String> {
         let n = self.u32()? as usize;
         if n > (self.buf.len() - self.pos) / 4 {
@@ -519,6 +560,46 @@ fn encode(msg: &Msg) -> Vec<u8> {
             e.f64(*loss_sum);
             e.f32s(grads);
         }
+        Msg::WorkQ {
+            round,
+            work_id,
+            weights_version,
+            sizes,
+            scale,
+            delta,
+            count,
+            feat_dim,
+            target_dim,
+            samples,
+        } => {
+            e.u64(*round);
+            e.u64(*work_id);
+            e.u32(*weights_version);
+            e.u32s(sizes);
+            e.f32(*scale);
+            e.i8s(delta);
+            e.u32(*count);
+            e.u32(*feat_dim);
+            e.u32(*target_dim);
+            e.f32s(samples);
+        }
+        Msg::GradQ {
+            round,
+            work_id,
+            weights_version,
+            count,
+            loss_sum,
+            scale,
+            grads,
+        } => {
+            e.u64(*round);
+            e.u64(*work_id);
+            e.u32(*weights_version);
+            e.u32(*count);
+            e.f64(*loss_sum);
+            e.f32(*scale);
+            e.i8s(grads);
+        }
         Msg::Ping { nonce } => e.u64(*nonce),
         Msg::Pong { nonce } => e.u64(*nonce),
         Msg::Bye { reason } => e.str(reason),
@@ -571,6 +652,27 @@ fn decode(type_id: u16, buf: &[u8]) -> std::result::Result<Msg, String> {
             loss_sum: d.f64()?,
             grads: d.f32s()?,
         },
+        T_WORK_Q => Msg::WorkQ {
+            round: d.u64()?,
+            work_id: d.u64()?,
+            weights_version: d.u32()?,
+            sizes: d.u32s()?,
+            scale: d.f32()?,
+            delta: d.i8s()?,
+            count: d.u32()?,
+            feat_dim: d.u32()?,
+            target_dim: d.u32()?,
+            samples: d.f32s()?,
+        },
+        T_GRAD_Q => Msg::GradQ {
+            round: d.u64()?,
+            work_id: d.u64()?,
+            weights_version: d.u32()?,
+            count: d.u32()?,
+            loss_sum: d.f64()?,
+            scale: d.f32()?,
+            grads: d.i8s()?,
+        },
         T_PING => Msg::Ping { nonce: d.u64()? },
         T_PONG => Msg::Pong { nonce: d.u64()? },
         T_BYE => Msg::Bye { reason: d.str()? },
@@ -583,6 +685,36 @@ fn decode(type_id: u16, buf: &[u8]) -> std::result::Result<Msg, String> {
     };
     d.end()?;
     Ok(msg)
+}
+
+/// Quantize a gradient vector to int8 with one global symmetric scale.
+pub fn quantize_grads(grads: &[f32]) -> (Vec<i8>, f32) {
+    let mut max = 0.0f32;
+    for &g in grads {
+        let a = g.abs();
+        if a > max {
+            max = a;
+        }
+    }
+    if !max.is_finite() || max == 0.0 {
+        return (vec![0i8; grads.len()], 0.0);
+    }
+    let scale = max / 127.0;
+    let inv = 1.0 / scale;
+    let q = grads
+        .iter()
+        .map(|&g| (g * inv).round().clamp(-127.0, 127.0) as i8)
+        .collect();
+    (q, scale)
+}
+
+pub fn dequantize_grads(q: &[i8], scale: f32) -> Vec<f32> {
+    q.iter().map(|&x| x as f32 * scale).collect()
+}
+
+/// Quantize a dense weight delta to int8 with one global scale.
+pub fn quantize_delta(delta: &[f32]) -> (Vec<i8>, f32) {
+    quantize_grads(delta)
 }
 
 /// Convenience for tests and logging: CRC digest of a weight vector.
@@ -641,6 +773,27 @@ mod tests {
             count: 2,
             loss_sum: 0.125,
             grads: vec![1.0, 2.0, 3.0],
+        });
+        roundtrip(Msg::WorkQ {
+            round: 12,
+            work_id: 100,
+            weights_version: 6,
+            sizes: vec![4, 8, 3],
+            scale: 0.25,
+            delta: vec![1, -2, 3, 127, -127],
+            count: 2,
+            feat_dim: 2,
+            target_dim: 1,
+            samples: vec![0.0, 1.0, -1.0, 1.0, 0.0, 1.0],
+        });
+        roundtrip(Msg::GradQ {
+            round: 12,
+            work_id: 99,
+            weights_version: 6,
+            count: 2,
+            loss_sum: 0.125,
+            scale: 0.5,
+            grads: vec![1, -2, 3],
         });
         roundtrip(Msg::Ping { nonce: 42 });
         roundtrip(Msg::Pong { nonce: 42 });
@@ -744,5 +897,15 @@ mod tests {
         write_frame(&mut buf, &msg).unwrap();
         buf.truncate(10);
         assert!(read_frame(&mut Cursor::new(buf)).is_err());
+    }
+
+    #[test]
+    fn quantize_roundtrip() {
+        let v = vec![0.0, 1.0, -2.0, 0.5, -0.25];
+        let (q, scale) = quantize_grads(&v);
+        let back = dequantize_grads(&q, scale);
+        for (a, b) in v.iter().zip(back.iter()) {
+            assert!((a - b).abs() <= scale.max(1e-6), "{a} vs {b}");
+        }
     }
 }

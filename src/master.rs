@@ -33,7 +33,7 @@ use crate::checkpoint::Checkpoint;
 use crate::dataset::Dataset;
 use crate::error::{Error, Result};
 use crate::mlp::{compute_shard, Mlp};
-use crate::protocol::{write_frame, FrameReader, Msg, MAX_PAYLOAD, PROTO_VERSION};
+use crate::protocol::{dequantize_grads, write_frame, FrameReader, Msg, MAX_PAYLOAD, PROTO_VERSION};
 use crate::rng::Rng;
 use crate::trainer::save_checkpoint;
 
@@ -1000,6 +1000,25 @@ fn handle_connection_inner(stream: TcpStream, shared: &Arc<Shared>, peer: &str) 
                     count,
                     loss_sum,
                     grads,
+                });
+            }
+            Ok(Msg::GradQ {
+                round,
+                work_id,
+                weights_version,
+                count,
+                loss_sum,
+                scale,
+                grads,
+            }) => {
+                let _ = shared.events.send(Event::Grad {
+                    key,
+                    round,
+                    work_id,
+                    weights_version,
+                    count,
+                    loss_sum,
+                    grads: dequantize_grads(&grads, scale),
                 });
             }
             Ok(Msg::Pong { .. }) => {

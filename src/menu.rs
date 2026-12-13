@@ -634,6 +634,8 @@ fn menu_aggregator(_cfg: &mut Cfg) -> Result<()> {
         lanes,
         device: Device::parse(&device_s)?,
         timeout_ms: 30_000,
+        quantize: true,
+        quantize_weights: true,
     };
     crate::aggregator::run(&opts)
 }
@@ -658,6 +660,7 @@ fn menu_worker(cfg: &mut Cfg) -> Result<()> {
         token,
         max_retries: 0,
         device,
+        quantize: false,
     })
 }
 

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::backend::{Backend, Device};
 use crate::error::{Error, Result};
 use crate::mlp::Mlp;
-use crate::protocol::{weights_digest, write_frame, FrameReader, Msg, PROTO_VERSION};
+use crate::protocol::{quantize_grads, weights_digest, write_frame, FrameReader, Msg, PROTO_VERSION};
 
 #[derive(Clone, Debug)]
 pub struct WorkerOptions {
@@ -22,6 +22,7 @@ pub struct WorkerOptions {
     /// 0 = retry forever, otherwise give up after this many consecutive failures.
     pub max_retries: u32,
     pub device: Device,
+    pub quantize: bool,
 }
 
 enum End {
@@ -129,6 +130,7 @@ fn session(opts: &WorkerOptions, backend: &mut Backend) -> Result<End> {
     }
 
     let mut cache: Option<(u32, Mlp)> = None;
+    let mut cached_weights: Option<(u32, Vec<f32>)> = None;
     let mut works = 0u64;
     loop {
         match reader.read_msg() {
@@ -182,6 +184,7 @@ fn session(opts: &WorkerOptions, backend: &mut Backend) -> Result<End> {
                     );
                     return Err(Error::msg("权重摘要不匹配，断开重连"));
                 }
+                cached_weights = Some((weights_version, weights.clone()));
                 if cache.as_ref().map(|(d, _)| *d) != Some(digest) {
                     let net = Mlp::from_params(&sizes, weights)?;
                     cache = Some((digest, net));
@@ -194,22 +197,133 @@ fn session(opts: &WorkerOptions, backend: &mut Backend) -> Result<End> {
                     target_dim as usize,
                     count as usize,
                 )?;
-                write_frame(
-                    &mut writer,
-                    &Msg::Grad {
+                let reply = if opts.quantize {
+                    let (q, scale) = quantize_grads(&grads);
+                    Msg::GradQ {
+                        round,
+                        work_id,
+                        weights_version,
+                        count: got as u32,
+                        loss_sum,
+                        scale,
+                        grads: q,
+                    }
+                } else {
+                    Msg::Grad {
                         round,
                         work_id,
                         weights_version,
                         count: got as u32,
                         loss_sum,
                         grads,
-                    },
-                )
-                .map_err(|e| Error::msg(format!("回传梯度失败: {e}")))?;
+                    }
+                };
+                write_frame(&mut writer, &reply)
+                    .map_err(|e| Error::msg(format!("回传梯度失败: {e}")))?;
                 works += 1;
                 if works <= 3 || works.is_multiple_of(10) {
                     println!(
                         "[worker {}] round {} work {}: {} 样本, loss {:.6}, {:.1?}",
+                        opts.id,
+                        round,
+                        work_id,
+                        got,
+                        (loss_sum / got as f64) as f32,
+                        t0.elapsed()
+                    );
+                }
+            }
+            Ok(Msg::WorkQ {
+                round,
+                work_id,
+                weights_version,
+                sizes,
+                scale,
+                delta,
+                count,
+                feat_dim,
+                target_dim,
+                samples,
+            }) => {
+                let t0 = Instant::now();
+                let sizes: Vec<usize> = sizes.iter().map(|&s| s as usize).collect();
+                let Some((ver, wref)) = cached_weights.as_mut() else {
+                    let _ = write_frame(
+                        &mut writer,
+                        &Msg::Error {
+                            code: 5,
+                            msg: "WorkQ 前没有完整权重".into(),
+                        },
+                    );
+                    return Err(Error::msg("WorkQ 前没有完整权重，断开重连"));
+                };
+                if *ver + 1 != weights_version || wref.len() != delta.len() {
+                    let _ = write_frame(
+                        &mut writer,
+                        &Msg::Error {
+                            code: 6,
+                            msg: "WorkQ 版本不连续".into(),
+                        },
+                    );
+                    return Err(Error::msg("WorkQ 版本不连续，断开重连"));
+                }
+                for (w, &q) in wref.iter_mut().zip(delta.iter()) {
+                    *w += q as f32 * scale;
+                }
+                *ver = weights_version;
+                let weights = wref.clone();
+                let digest = weights_digest(&weights);
+                if sizes.len() < 2
+                    || feat_dim == 0
+                    || target_dim == 0
+                    || feat_dim as usize != sizes[0]
+                    || target_dim as usize != sizes[sizes.len() - 1]
+                {
+                    return Err(Error::msg("WorkQ 维度不一致"));
+                }
+                let stride = feat_dim as usize + target_dim as usize;
+                if count == 0 || samples.len() != count as usize * stride {
+                    return Err(Error::msg("WorkQ 样本长度不符"));
+                }
+                if cache.as_ref().map(|(d, _)| *d) != Some(digest) {
+                    let net = Mlp::from_params(&sizes, weights)?;
+                    cache = Some((digest, net));
+                }
+                let net = &cache.as_ref().expect("cache").1;
+                let (grads, loss_sum, got) = backend.compute_packed(
+                    net,
+                    &samples,
+                    feat_dim as usize,
+                    target_dim as usize,
+                    count as usize,
+                )?;
+                let reply = if opts.quantize {
+                    let (q, scale) = quantize_grads(&grads);
+                    Msg::GradQ {
+                        round,
+                        work_id,
+                        weights_version,
+                        count: got as u32,
+                        loss_sum,
+                        scale,
+                        grads: q,
+                    }
+                } else {
+                    Msg::Grad {
+                        round,
+                        work_id,
+                        weights_version,
+                        count: got as u32,
+                        loss_sum,
+                        grads,
+                    }
+                };
+                write_frame(&mut writer, &reply)
+                    .map_err(|e| Error::msg(format!("回传梯度失败: {e}")))?;
+                works += 1;
+                if works <= 3 || works.is_multiple_of(10) {
+                    println!(
+                        "[worker {}] round {} work {} (delta): {} 样本, loss {:.6}, {:.1?}",
                         opts.id,
                         round,
                         work_id,
