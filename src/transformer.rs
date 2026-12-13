@@ -2963,31 +2963,76 @@ impl Transformer {
         let t_b0 = std::time::Instant::now();
         let x_final = &ws.xs[cfg.n_layers * n * d..(cfg.n_layers + 1) * n * d];
         let fn_off = final_norm_off(cfg);
+        let wo_off = wout_off(cfg);
         rmsnorm_rows_batch(x_final, &p[fn_off..fn_off + d], &mut ws.xh, n, d);
 
-        let loss_parts = softmax_ce_rows(&mut ws.logits, targets, vocab, inv_t);
-        let loss = (loss_parts.iter().sum::<f64>() as f32) * inv_t;
-
-        let wo_off = wout_off(cfg);
-        linear_bwd_w(
-            &mut g[wo_off..wo_off + vocab * d],
-            &ws.logits,
-            &ws.xh,
-            n,
-            vocab,
-            d,
-        );
-        linear_bwd_x1_rmsnorm(
-            &p[wo_off..wo_off + vocab * d],
-            &ws.logits,
-            x_final,
-            &p[fn_off..fn_off + d],
-            &mut ws.dcur,
-            &mut g[fn_off..fn_off + d],
-            n,
-            vocab,
-            d,
-        );
+        // Device-resident path: keep logits/dlogits in VRAM, run CE on GPU.
+        let mut loss = 0.0f32;
+        let mut ce_done = false;
+        #[cfg(feature = "gpu")]
+        if crate::gpu::hip::resident_requested() && !cfg.tie_embeddings {
+            if let Some(parts) = crate::gpu::hip::logits_ce_device(
+                &ws.xh,
+                &p[wo_off..wo_off + vocab * d],
+                targets,
+                n,
+                vocab,
+                d,
+                inv_t,
+            ) {
+                loss = (parts.iter().sum::<f64>() as f32) * inv_t;
+                if crate::gpu::hip::bwd_w_from_dlogits(
+                    &mut g[wo_off..wo_off + vocab * d],
+                    &ws.xh,
+                    n,
+                    vocab,
+                    d,
+                ) {
+                    let mut tmp = vec![0.0f32; n * d];
+                    if crate::gpu::hip::bwd_x_from_dlogits(
+                        &p[wo_off..wo_off + vocab * d],
+                        &mut tmp,
+                        n,
+                        vocab,
+                        d,
+                    ) {
+                        rmsnorm_bwd_batch(
+                            x_final,
+                            &p[fn_off..fn_off + d],
+                            &tmp,
+                            &mut ws.dcur,
+                            &mut g[fn_off..fn_off + d],
+                            n,
+                            d,
+                        );
+                        ce_done = true;
+                    }
+                }
+            }
+        }
+        if !ce_done {
+            let loss_parts = softmax_ce_rows(&mut ws.logits, targets, vocab, inv_t);
+            loss = (loss_parts.iter().sum::<f64>() as f32) * inv_t;
+            linear_bwd_w(
+                &mut g[wo_off..wo_off + vocab * d],
+                &ws.logits,
+                &ws.xh,
+                n,
+                vocab,
+                d,
+            );
+            linear_bwd_x1_rmsnorm(
+                &p[wo_off..wo_off + vocab * d],
+                &ws.logits,
+                x_final,
+                &p[fn_off..fn_off + d],
+                &mut ws.dcur,
+                &mut g[fn_off..fn_off + d],
+                n,
+                vocab,
+                d,
+            );
+        }
 
         let t_final = t_b0.elapsed();
         let t_l0 = std::time::Instant::now();

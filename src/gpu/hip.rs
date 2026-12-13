@@ -317,6 +317,32 @@ extern "C" __global__ void attn_bwd_b(
     }
 }
 
+extern "C" __global__ void ce_bwd(
+    float* logits, const int* targets, float* losses,
+    int N, int V, float inv_t, int pad)
+{
+    (void)pad;
+    int row = blockIdx.x;
+    if (row >= N) return;
+    int tid = threadIdx.x;
+    float* r = logits + (long)row * V;
+    __shared__ float red[256];
+    float lm = -1e30f;
+    for (int j = tid; j < V; j += blockDim.x) lm = fmaxf(lm, r[j]);
+    float mx = bmax(red, lm);
+    float ls = 0.f;
+    for (int j = tid; j < V; j += blockDim.x) ls += __expf(r[j] - mx);
+    float sum = bsum(red, ls);
+    int tgt = targets[row];
+    float tlog = r[tgt];
+    losses[row] = mx + __logf(sum) - tlog;
+    for (int j = tid; j < V; j += blockDim.x) {
+        float p = __expf(r[j] - mx) / sum;
+        float onehot = (j == tgt) ? 1.f : 0.f;
+        r[j] = (p - onehot) * inv_t;
+    }
+}
+
 "#;
 
 struct Ctx {
@@ -1170,6 +1196,8 @@ fn gpu_check_ctx(ctx: &Ctx) -> std::result::Result<String, String> {
     out.push_str(&resident_msg);
     let attn_msg = attention_selftest(ctx)?;
     out.push_str(&attn_msg);
+    let ce_msg = ce_selftest(ctx)?;
+    out.push_str(&ce_msg);
     // Weight-cache path (used by forward/backward-x in training).
     let (wm, wn, wk) = (512usize, 320usize, 128usize);
     let wa: Vec<f32> = (0..wm * wk).map(|i| ((i * 3 + 1) % 11) as f32 * 0.02 - 0.1).collect();
@@ -2122,4 +2150,313 @@ fn attention_selftest(ctx: &Ctx) -> std::result::Result<String, String> {
         return Err(format!("HIP attention 误差过大: {e:.3e}"));
     }
     Ok(format!("HIP attention 自检: fwd/bwd 误差 {e:.3e}\n"))
+}
+
+// ---------------------------------------------------------------------------
+// Device-side logits + softmax cross-entropy (no host logits / dlogits roundtrip).
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct DSlot(*mut c_void, usize, usize, usize);
+unsafe impl Send for DSlot {}
+unsafe impl Sync for DSlot {}
+
+static DLOGITS: OnceLock<Mutex<Option<DSlot>>> = OnceLock::new();
+
+fn dlogits_slot() -> &'static Mutex<Option<DSlot>> {
+    DLOGITS.get_or_init(|| Mutex::new(None))
+}
+
+impl Ctx {
+    unsafe fn gemm_into_dev(
+        &self,
+        kind: &'static str,
+        m: usize,
+        n: usize,
+        k: usize,
+        a: &[f32],
+        b_dev: *mut c_void,
+        c_dev: *mut c_void,
+        add: bool,
+    ) -> Result<()> {
+        let ab = a.len() * 4;
+        let ap = self.buffer(ab)?;
+        let ae = (self.rt.memcpy)(ap, a.as_ptr() as *const c_void, ab, MEMCPY_H2D);
+        let r = if ae != HIP_OK {
+            Err(Error::msg("上传 A 失败"))
+        } else {
+            self.enqueue(kind, m, n, k, ap, b_dev, c_dev, add)
+                .and_then(|_| self.sync())
+        };
+        self.release(ap, ab);
+        r
+    }
+
+    unsafe fn gemm_dev_a_host_b(
+        &self,
+        kind: &'static str,
+        m: usize,
+        n: usize,
+        k: usize,
+        a_dev: *mut c_void,
+        b: &[f32],
+        c_dev: *mut c_void,
+        add: bool,
+    ) -> Result<()> {
+        let bb = b.len() * 4;
+        let bp = self.buffer(bb)?;
+        let be = (self.rt.memcpy)(bp, b.as_ptr() as *const c_void, bb, MEMCPY_H2D);
+        let r = if be != HIP_OK {
+            Err(Error::msg("上传 B 失败"))
+        } else {
+            self.enqueue(kind, m, n, k, a_dev, bp, c_dev, add)
+                .and_then(|_| self.sync())
+        };
+        self.release(bp, bb);
+        r
+    }
+
+    unsafe fn gemm_dev_ab_host_c(
+        &self,
+        kind: &'static str,
+        m: usize,
+        n: usize,
+        k: usize,
+        a_dev: *mut c_void,
+        b_dev: *mut c_void,
+        c: &mut [f32],
+    ) -> Result<()> {
+        let cb = c.len() * 4;
+        let cp = self.buffer(cb)?;
+        let r = self
+            .enqueue(kind, m, n, k, a_dev, b_dev, cp, false)
+            .and_then(|_| self.sync());
+        if r.is_ok() {
+            let e = (self.rt.memcpy)(c.as_mut_ptr() as *mut c_void, cp, cb, MEMCPY_D2H);
+            self.release(cp, cb);
+            if e != HIP_OK {
+                return Err(Error::msg("下载 C 失败"));
+            }
+            Ok(())
+        } else {
+            self.release(cp, cb);
+            r
+        }
+    }
+}
+
+/// Device logits + CE backward.  Returns per-row losses and keeps dlogits in
+/// device memory for the following weight/x gradients.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn logits_ce_device(
+    xh: &[f32],
+    w: &[f32],
+    targets: &[u32],
+    n: usize,
+    vocab: usize,
+    d: usize,
+    inv_t: f32,
+) -> Option<Vec<f64>> {
+    if !resident_requested() || !enabled() || !probe_ok() || n == 0 || vocab == 0 {
+        return None;
+    }
+    let wdev = resident_weight_ptr(w)?;
+    let out = with_ctx(|c| -> Result<Vec<f64>> {
+        unsafe {
+            let lb = n
+                .checked_mul(vocab)
+                .and_then(|x| x.checked_mul(4))
+                .ok_or_else(|| Error::msg("logits 大小溢出"))?;
+            let lbuf = c.buffer(lb)?;
+            if let Err(e) = c.gemm_into_dev("gemm_nt", n, vocab, d, xh, wdev, lbuf, false) {
+                c.release(lbuf, lb);
+                return Err(e);
+            }
+            let tg: Vec<i32> = targets.iter().map(|&x| x as i32).collect();
+            let tb = n * 4;
+            let tbuf = c.buffer(tb)?;
+            if (c.rt.memcpy)(tbuf, tg.as_ptr() as *const c_void, tb, MEMCPY_H2D) != HIP_OK {
+                c.release(tbuf, tb);
+                c.release(lbuf, lb);
+                return Err(Error::msg("上传 targets 失败"));
+            }
+            let losses = c.buffer(tb)?;
+            let mut nn = n as i32;
+            let mut vv = vocab as i32;
+            let mut it = inv_t;
+            let mut pad = 0i32;
+            let mut lbp = lbuf;
+            let mut tbp = tbuf;
+            let mut lsp = losses;
+            let mut args: [*mut c_void; 7] = [
+                &mut lbp as *mut *mut c_void as *mut c_void,
+                &mut tbp as *mut *mut c_void as *mut c_void,
+                &mut lsp as *mut *mut c_void as *mut c_void,
+                &mut nn as *mut i32 as *mut c_void,
+                &mut vv as *mut i32 as *mut c_void,
+                &mut it as *mut f32 as *mut c_void,
+                &mut pad as *mut i32 as *mut c_void,
+            ];
+            let grid = n as u32;
+            if let Err(e) = c.launch_raw("ce_bwd", &mut args, grid, 256) {
+                c.release(tbuf, tb);
+                c.release(losses, tb);
+                c.release(lbuf, lb);
+                return Err(e);
+            }
+            if let Err(e) = c.sync() {
+                c.release(tbuf, tb);
+                c.release(losses, tb);
+                c.release(lbuf, lb);
+                return Err(e);
+            }
+            let mut parts = vec![0.0f32; n];
+            if (c.rt.memcpy)(
+                parts.as_mut_ptr() as *mut c_void,
+                losses,
+                tb,
+                MEMCPY_D2H,
+            ) != HIP_OK
+            {
+                c.release(tbuf, tb);
+                c.release(losses, tb);
+                c.release(lbuf, lb);
+                return Err(Error::msg("下载 loss 失败"));
+            }
+            c.release(tbuf, tb);
+            c.release(losses, tb);
+            let mut slot = dlogits_slot().lock().unwrap();
+            if let Some(DSlot(old, old_b, _, _)) = slot.take() {
+                c.release(old, old_b);
+            }
+            *slot = Some(DSlot(lbuf, lb, n, vocab));
+            Ok(parts.into_iter().map(|x| x as f64).collect())
+        }
+    });
+    out.and_then(|r| r.ok())
+}
+
+/// dW = dlogits^T · xh, accumulated directly into the resident gradient.
+pub(crate) fn bwd_w_from_dlogits(gw: &mut [f32], xh: &[f32], n: usize, vocab: usize, d: usize) -> bool {
+    if !resident_requested() || !enabled() {
+        return false;
+    }
+    let gdev = match resident_grad_ptr(gw) {
+        Some(p) => p,
+        None => return false,
+    };
+    let slot = match dlogits_slot().lock().ok().and_then(|g| *g) {
+        Some(s) => s,
+        None => return false,
+    };
+    let DSlot(dl, _, _, _) = slot;
+    with_ctx(|c| unsafe {
+        c.gemm_dev_a_host_b("gemm_tn", vocab, d, n, dl, xh, gdev, true)
+    })
+    .and_then(|r| r.ok())
+    .is_some()
+}
+
+/// tmp = dlogits · Wout (gradient wrt final-norm output), downloaded to host.
+pub(crate) fn bwd_x_from_dlogits(w: &[f32], tmp: &mut [f32], n: usize, vocab: usize, d: usize) -> bool {
+    if !resident_requested() || !enabled() {
+        return false;
+    }
+    let wdev = match resident_weight_ptr(w) {
+        Some(p) => p,
+        None => return false,
+    };
+    let slot = match dlogits_slot().lock().ok().and_then(|g| *g) {
+        Some(s) => s,
+        None => return false,
+    };
+    let DSlot(dl, _, sn, sv) = slot;
+    if sn != n || sv != vocab { return false; }
+    let ok = with_ctx(|c| unsafe {
+        c.gemm_dev_ab_host_c("gemm_nn", n, d, vocab, dl, wdev, tmp)
+    })
+    .and_then(|r| r.ok())
+    .is_some();
+    if ok {
+        if let Some(DSlot(p, b, _, _)) = dlogits_slot().lock().unwrap().take() {
+            let _ = with_ctx(|c| unsafe { c.release(p, b); Ok::<(), Error>(()) });
+        }
+    }
+    ok
+}
+
+fn ce_selftest(ctx: &Ctx) -> std::result::Result<String, String> {
+    unsafe {
+        let (n, vocab, d) = (3usize, 13usize, 4usize);
+        let xh: Vec<f32> = (0..n * d).map(|i| ((i * 7 + 1) % 11) as f32 * 0.1 - 0.5).collect();
+        let w: Vec<f32> = (0..vocab * d).map(|i| ((i * 5 + 2) % 7) as f32 * 0.1 - 0.3).collect();
+        let targets: Vec<i32> = vec![0, 5, 12];
+        let mut wb: *mut c_void = std::ptr::null_mut();
+        if (ctx.rt.malloc)(&mut wb, w.len() * 4) != HIP_OK { return Err("CE 自检 malloc W 失败".into()); }
+        if (ctx.rt.memcpy)(wb, w.as_ptr() as *const c_void, w.len() * 4, MEMCPY_H2D) != HIP_OK {
+            return Err("CE 自检上传 W 失败".into());
+        }
+        let lb = n * vocab * 4;
+        let lbuf = ctx.buffer(lb).map_err(|e| e.to_string())?;
+        ctx.gemm_into_dev("gemm_nt", n, vocab, d, &xh, wb, lbuf, false)
+            .map_err(|e| e.to_string())?;
+        let tb = n * 4;
+        let tbuf = ctx.buffer(tb).map_err(|e| e.to_string())?;
+        let lbuf2 = ctx.buffer(tb).map_err(|e| e.to_string())?;
+        if (ctx.rt.memcpy)(tbuf, targets.as_ptr() as *const c_void, tb, MEMCPY_H2D) != HIP_OK {
+            return Err("CE 自检上传 targets 失败".into());
+        }
+        let inv_t = 1.0f32 / 3.0;
+        let (mut nn, mut vv) = (n as i32, vocab as i32);
+        let mut it = inv_t;
+        let mut pad = 0i32;
+        let mut lp = lbuf;
+        let mut tp = tbuf;
+        let mut sp = lbuf2;
+        let mut args: [*mut c_void; 7] = [
+            &mut lp as *mut *mut c_void as *mut c_void,
+            &mut tp as *mut *mut c_void as *mut c_void,
+            &mut sp as *mut *mut c_void as *mut c_void,
+            &mut nn as *mut i32 as *mut c_void,
+            &mut vv as *mut i32 as *mut c_void,
+            &mut it as *mut f32 as *mut c_void,
+            &mut pad as *mut i32 as *mut c_void,
+        ];
+        ctx.launch_raw("ce_bwd", &mut args, n as u32, 256).map_err(|e| e.to_string())?;
+        ctx.sync().map_err(|e| e.to_string())?;
+        let mut logs = vec![0.0f32; n * vocab];
+        let mut losses = vec![0.0f32; n];
+        let ok = (ctx.rt.memcpy)(logs.as_mut_ptr() as *mut c_void, lbuf, lb, MEMCPY_D2H) == HIP_OK
+            && (ctx.rt.memcpy)(losses.as_mut_ptr() as *mut c_void, lbuf2, tb, MEMCPY_D2H) == HIP_OK;
+        if !ok { return Err("CE 自检下载失败".into()); }
+        ctx.release(lbuf, lb);
+        ctx.release(lbuf2, tb);
+        ctx.release(tbuf, tb);
+        let _ = (ctx.rt.free)(wb);
+        let mut maxe = 0.0f32;
+        for row in 0..n {
+            let tgt = targets[row] as usize;
+            // logs was overwritten with dlogits; recompute reference from xh/w.
+            let mut ref_logits = vec![0.0f32; vocab];
+            for j in 0..vocab {
+                let mut s = 0.0f32;
+                for x in 0..d { s += xh[row * d + x] * w[j * d + x]; }
+                ref_logits[j] = s;
+            }
+            let mut m = f32::NEG_INFINITY;
+            for &x in &ref_logits { m = m.max(x); }
+            let mut sum = 0.0f32;
+            for &x in &ref_logits { sum += (x - m).exp(); }
+            let lse = m + sum.ln();
+            let want_loss = lse - ref_logits[tgt];
+            maxe = maxe.max((losses[row] - want_loss).abs());
+            for j in 0..vocab {
+                let p = (ref_logits[j] - m).exp() / sum;
+                let want = (p - if j == tgt { 1.0 } else { 0.0 }) * inv_t;
+                maxe = maxe.max((logs[row * vocab + j] - want).abs());
+            }
+        }
+        if maxe > 2e-4 { return Err(format!("CE 自检误差过大: {maxe:.3e}")); }
+        Ok(format!("HIP CE 自检: loss/dlogits 误差 {maxe:.3e}\n"))
+    }
 }
