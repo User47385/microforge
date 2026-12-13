@@ -167,6 +167,7 @@ fn load_blas() -> Option<Blas> {
 }
 
 pub(crate) const SRC: &str = r#"#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
 #define TS 16
 #define BM 64
 #define BN 64
@@ -366,8 +367,83 @@ extern "C" __global__ void attn_fwd(
 
 extern "C" __global__ void attn_bwd_a(
     const float* q, const float* dctx, const float* k, const float* v,
-    float* dq, float* probs, float* dsmat,
+    float* dq, float* rowmax, float* rowsum, float* rowspdp,
     int B, int T, int CAP, int D, int NH, int HD, float scale, int pad)
+{
+    (void)pad;
+    int idx = blockIdx.x, tid = threadIdx.x;
+    int row = idx % T, bh = idx / T, bi = bh / NH, h = bh % NH;
+    __shared__ float p[2048];
+    __shared__ float dpb[2048];
+    __shared__ float red[256];
+    long qb = (((long)bi * T + row) * D) + h * HD;
+    long ridx = (long)bh * T + row;
+    float lmax = -1e30f;
+    for (int j = tid; j <= row; j += blockDim.x) {
+        long kb = (((long)bi * CAP + j) * D) + h * HD;
+        float s = hdot(q + qb, k + kb, HD) * scale;
+        p[j] = s; lmax = fmaxf(lmax, s);
+    }
+    float mx = bmax(red, lmax);
+    float ls = 0.f;
+    for (int j = tid; j <= row; j += blockDim.x) { float e = __expf(p[j] - mx); p[j] = e; ls += e; }
+    float sum = bsum(red, ls);
+    float inv = 1.f / sum;
+    for (int j = tid; j <= row; j += blockDim.x) p[j] *= inv;
+    rowmax[ridx] = mx; rowsum[ridx] = sum;
+    __syncthreads();
+    float sp = 0.f;
+    for (int j = tid; j <= row; j += blockDim.x) {
+        long vb = (((long)bi * CAP + j) * D) + h * HD;
+        float dp = hdot(dctx + qb, v + vb, HD);
+        dpb[j] = dp; sp += p[j] * dp;
+    }
+    float spdp = bsum(red, sp);
+    rowspdp[ridx] = spdp;
+    __syncthreads();
+    for (int kk = tid; kk < HD; kk += blockDim.x) {
+        float acc = 0.f;
+        for (int j = 0; j <= row; j++) {
+            long kb = (((long)bi * CAP + j) * D) + h * HD;
+            float ds = p[j] * (dpb[j] - spdp) * scale;
+            acc += ds * k[kb + kk];
+        }
+        dq[qb + kk] = acc;
+    }
+}
+extern "C" __global__ void attn_bwd_b(
+    const float* q, const float* dctx, const float* k, const float* v,
+    float* dk, float* dv, const float* rowmax, const float* rowsum,
+    const float* rowspdp, int B, int T, int CAP, int D, int NH, int HD,
+    float scale, int pad)
+{
+    (void)pad;
+    int idx = blockIdx.x, tid = threadIdx.x;
+    int col = idx % T, bh = idx / T, bi = bh / NH, h = bh % NH;
+    __shared__ float red[256];
+    long kb = (((long)bi * CAP + col) * D) + h * HD;
+    for (int row = col; row < T; row++) {
+        long qb = (((long)bi * T + row) * D) + h * HD;
+        float part = 0.f;
+        for (int kk = tid; kk < HD; kk += blockDim.x) part += q[qb + kk] * k[kb + kk];
+        float score = bsum(red, part) * scale;
+        float dpart = 0.f;
+        for (int kk = tid; kk < HD; kk += blockDim.x) dpart += dctx[qb + kk] * v[kb + kk];
+        float dpsum = bsum(red, dpart);
+        long ridx = (long)bh * T + row;
+        float p = __expf(score - rowmax[ridx]) / rowsum[ridx];
+        float ds = p * (dpsum - rowspdp[ridx]) * scale;
+        for (int kk = tid; kk < HD; kk += blockDim.x) {
+            dk[kb + kk] += ds * q[qb + kk];
+            dv[kb + kk] += p * dctx[qb + kk];
+        }
+        __syncthreads();
+    }
+}
+extern "C" __global__ void attn_bwd_a_m(
+    const float* q, const float* dctx, const float* k, const float* v,
+    float* dq, void* probs, void* dsmat,
+    int B, int T, int CAP, int D, int NH, int HD, float scale, int half, int pad)
 {
     (void)pad;
     int idx = blockIdx.x, tid = threadIdx.x;
@@ -403,8 +479,13 @@ extern "C" __global__ void attn_bwd_a(
         float ds = p[j] * (dpb[j] - spdp) * scale;
         dsb[j] = ds;
         long o = (ridx * T) + j;
-        probs[o] = p[j];
-        dsmat[o] = ds;
+        if (half) {
+            ((__half*)probs)[o] = __float2half_rn(p[j]);
+            ((__half*)dsmat)[o] = __float2half_rn(ds);
+        } else {
+            ((float*)probs)[o] = p[j];
+            ((float*)dsmat)[o] = ds;
+        }
     }
     __syncthreads();
     for (int kk = tid; kk < HD; kk += blockDim.x) {
@@ -417,11 +498,11 @@ extern "C" __global__ void attn_bwd_a(
     }
 }
 
-extern "C" __global__ void attn_bwd_b(
+extern "C" __global__ void attn_bwd_b_m(
     const float* q, const float* dctx, const float* k, const float* v,
-    float* dk, float* dv, const float* probs, const float* dsmat,
+    float* dk, float* dv, const void* probs, const void* dsmat,
     int B, int T, int CAP, int D, int NH, int HD,
-    float scale, int pad)
+    float scale, int half, int pad)
 {
     (void)pad;
     int idx = blockIdx.x, tid = threadIdx.x;
@@ -430,8 +511,14 @@ extern "C" __global__ void attn_bwd_b(
     for (int row = col; row < T; row++) {
         long qb = (((long)bi * T + row) * D) + h * HD;
         long o = (((long)bh * T + row) * T) + col;
-        float p = probs[o];
-        float ds = dsmat[o];
+        float p, ds;
+        if (half) {
+            p = __half2float(((const __half*)probs)[o]);
+            ds = __half2float(((const __half*)dsmat)[o]);
+        } else {
+            p = ((const float*)probs)[o];
+            ds = ((const float*)dsmat)[o];
+        }
         for (int kk = tid; kk < HD; kk += blockDim.x) {
             dk[kb + kk] += ds * q[qb + kk];
             dv[kb + kk] += p * dctx[qb + kk];
@@ -2848,6 +2935,14 @@ fn ffn_cache() -> &'static Mutex<Option<FfnCache>> {
 }
 
 impl Ctx {
+    unsafe fn alloc_bytes(&self, bytes: usize) -> Result<*mut c_void> {
+        let mut p: *mut c_void = std::ptr::null_mut();
+        if (self.rt.malloc)(&mut p, bytes) != HIP_OK {
+            return Err(Error::msg("attention 设备分配失败"));
+        }
+        Ok(p)
+    }
+
     unsafe fn alloc_f32(&self, len: usize) -> Result<*mut c_void> {
         let mut p: *mut c_void = std::ptr::null_mut();
         if (self.rt.malloc)(&mut p, len * 4) != HIP_OK {
@@ -3137,6 +3232,7 @@ struct AttnCache {
     dxn1: *mut c_void,
     probs: *mut c_void,
     dsmat: *mut c_void,
+    probs_half: bool,
 }
 unsafe impl Send for AttnCache {}
 unsafe impl Sync for AttnCache {}
@@ -3167,6 +3263,9 @@ impl Ctx {
                 kv_v: self.alloc_f32(b * cap * d)?,
             });
         }
+        let probs_half = t >= 128 && std::env::var_os("MFO_ATTN_FP32").is_none();
+        let mat_elems = b * nh * t * t;
+        let mat_bytes = mat_elems * if probs_half { 2 } else { 4 };
         *g = Some(AttnCache {
             b, t, cap, d, nh, hd, layers: v,
             dctx: self.alloc_f32(b * t * d)?,
@@ -3174,8 +3273,9 @@ impl Ctx {
             dk: self.alloc_f32(b * t * d)?,
             dv: self.alloc_f32(b * t * d)?,
             dxn1: self.alloc_f32(b * t * d)?,
-            probs: self.alloc_f32(b * nh * t * t)?,
-            dsmat: self.alloc_f32(b * nh * t * t)?,
+            probs: self.alloc_bytes(mat_bytes)?,
+            dsmat: self.alloc_bytes(mat_bytes)?,
+            probs_half,
         });
         Ok(())
     }
@@ -3212,16 +3312,18 @@ impl Ctx {
         dq: *mut c_void, dk: *mut c_void, dv: *mut c_void,
         probs: *mut c_void, dsmat: *mut c_void,
         b: usize, t: usize, cap: usize, d: usize, nh: usize, hd: usize, scale: f32,
+        half: bool,
     ) -> Result<()> {
         self.dev_zero_async(dk, b * cap * d)?;
         self.dev_zero_async(dv, b * cap * d)?;
         let (mut bi, mut ti, mut ci, mut di, mut ni, mut hi) =
             (b as i32, t as i32, cap as i32, d as i32, nh as i32, hd as i32);
         let mut sc = scale;
+        let mut hf = if half { 1i32 } else { 0i32 };
         let mut pad = 0i32;
         let mut qp = q; let mut dp = dctx; let mut kp = k; let mut vp = v;
         let mut dqp = dq; let mut prp = probs; let mut dsp = dsmat;
-        let mut args_a: [*mut c_void; 15] = [
+        let mut args_a: [*mut c_void; 16] = [
             &mut qp as *mut *mut c_void as *mut c_void,
             &mut dp as *mut *mut c_void as *mut c_void,
             &mut kp as *mut *mut c_void as *mut c_void,
@@ -3236,14 +3338,15 @@ impl Ctx {
             &mut ni as *mut i32 as *mut c_void,
             &mut hi as *mut i32 as *mut c_void,
             &mut sc as *mut f32 as *mut c_void,
+            &mut hf as *mut i32 as *mut c_void,
             &mut pad as *mut i32 as *mut c_void,
         ];
         if std::env::var_os("MFO_GPU_TRACE").is_some() {
             eprintln!("[hip] attn_bwd_a launch b={b} t={t} cap={cap} d={d} nh={nh} hd={hd}");
         }
-        self.launch_raw("attn_bwd_a", &mut args_a, (b * t * nh) as u32, 256)?;
+        self.launch_raw("attn_bwd_a_m", &mut args_a, (b * t * nh) as u32, 256)?;
         let mut dkp = dk; let mut dvp = dv;
-        let mut args_b: [*mut c_void; 16] = [
+        let mut args_b: [*mut c_void; 17] = [
             &mut qp as *mut *mut c_void as *mut c_void,
             &mut dp as *mut *mut c_void as *mut c_void,
             &mut kp as *mut *mut c_void as *mut c_void,
@@ -3259,6 +3362,7 @@ impl Ctx {
             &mut ni as *mut i32 as *mut c_void,
             &mut hi as *mut i32 as *mut c_void,
             &mut sc as *mut f32 as *mut c_void,
+            &mut hf as *mut i32 as *mut c_void,
             &mut pad as *mut i32 as *mut c_void,
         ];
         if std::env::var_os("MFO_GPU_TRACE").is_some() {
@@ -3414,6 +3518,7 @@ pub(crate) fn attention_backward_resident(
             c.attn_bwd_dev(
                 lay.q, cc.dctx, lay.kv_k, lay.kv_v,
                 cc.dq, cc.dk, cc.dv, cc.probs, cc.dsmat, b, t, cap, d, nh, hd, scale,
+                cc.probs_half,
             )?;
             c.rope_dev(cc.dq, cc.dk, cob, sib, n, t, nh, hd / 2, d, true)?;
             // dWq/dWk/dWv
