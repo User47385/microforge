@@ -352,7 +352,7 @@ extern "C" __global__ void attn_bwd_a(
         float acc = 0.f;
         for (int j = 0; j <= row; j++) {
             long kb = (((long)bi * CAP + j) * D) + h * HD;
-            float ds = p[j] * (dpb[j] - spdp);
+            float ds = p[j] * (dpb[j] - spdp) * scale;
             acc += ds * k[kb + kk];
         }
         dq[qb + kk] = acc;
@@ -380,7 +380,7 @@ extern "C" __global__ void attn_bwd_b(
         float dpsum = bsum(red, dpart);
         long ridx = (long)bh * T + row;
         float p = __expf(score - rowmax[ridx]) / rowsum[ridx];
-        float ds = p * (dpsum - rowspdp[ridx]);
+        float ds = p * (dpsum - rowspdp[ridx]) * scale;
         for (int kk = tid; kk < HD; kk += blockDim.x) {
             dk[kb + kk] += ds * q[qb + kk];
             dv[kb + kk] += p * dctx[qb + kk];
