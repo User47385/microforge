@@ -32,6 +32,27 @@ strip = "symbols"
 # Fully static, single-file Linux binary (musl).  A static musl binary cannot
 # dlopen the GPU driver, so the `gpu` backend is not usable in this profile;
 # build CPU-only static binaries with the default features.
+# Fast local iteration profile: same opt-level as release, but thin LTO and
+# parallel codegen units so `cargo build --profile quick` links much faster.
+# Shipping builds still use `--release` (fat LTO, codegen-units=1).
+[profile.quick]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+incremental = true
+panic = "abort"
+strip = "symbols"
+
+# Fastest local iteration: opt-level 3 unchanged, but no LTO and 16 codegen
+# units. Runtime may be a few percent slower; shipping uses `--release`.
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+panic = "abort"
+strip = "symbols"
+
 [profile.release-static]
 inherits = "release"
 panic = "abort"

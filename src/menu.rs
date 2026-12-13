@@ -759,6 +759,11 @@ fn menu_lm_train(cfg: &mut Cfg, gpu_only: bool) -> Result<()> {
     let steps = prompt_u64("训练 step", 1000)?;
     let lr = prompt_f32("lr", 0.0003)?;
     let warmup = prompt_u64("warmup step", 50)?;
+    let clip_default = cfg
+        .get("lm_clip", "1.0")
+        .parse::<f32>()
+        .unwrap_or(1.0);
+    let clip = prompt_f32("梯度裁剪 clip（0=关闭）", clip_default)?;
     let save_every = prompt_u64("每多少 step 保存", 200)?;
     if !gpu_only {
         let cpu_pct = prompt("CPU 权重 %（0-100，回车=自动；例 5 = CPU5%/GPU95%）", "auto")?;
@@ -817,6 +822,8 @@ fn menu_lm_train(cfg: &mut Cfg, gpu_only: bool) -> Result<()> {
         lr.to_string(),
         "--warmup".into(),
         warmup.to_string(),
+        "--grad-clip".into(),
+        clip.to_string(),
         "--save-every".into(),
         save_every.to_string(),
     ];
@@ -838,6 +845,7 @@ fn menu_lm_train(cfg: &mut Cfg, gpu_only: bool) -> Result<()> {
     cfg.set("bpe", bpe);
     cfg.set("token_data", data);
     cfg.set("lm_ckpt", ckpt);
+    cfg.set("lm_clip", clip.to_string());
     Ok(())
 }
 
@@ -930,3 +938,4 @@ fn menu_inspect(cfg: &mut Cfg) -> Result<()> {
     cfg.set("data", data.to_string_lossy().to_string());
     Ok(())
 }
+

@@ -423,6 +423,18 @@ MFO_GPU_DEVICE=1 mforge --no-admin gpu-check
 RUSTFLAGS="-C target-cpu=x86-64-v3 -C panic=abort -C relocation-model=static \
   -C link-arg=-no-pie -C strip=symbols" cargo build --release
 
+# 日常开发（快速）：opt-level 仍是 3，但 no LTO + 16 codegen units + incremental
+./scripts/build-fast.sh           # 首次全量，之后改代码通常几秒
+
+# 接近发布的检查：opt-level 3，thin LTO + 16 codegen units + incremental
+./scripts/build-quick.sh          # 首次全量，之后改代码通常 10–30 秒
+
+# 发布：保持 fat LTO / codegen-units=1，效率参数完全不变
+./scripts/build-release.sh
+
+# 只做语法/类型检查（最快）
+cargo check --profile quick
+
 # 仅本机加速（-C target-cpu=native；会生成 XOP/TBM/FMA4 等本机指令，
 # 跨机器复制可能 Illegal instruction，云主机务必用上面的 v3 构建）
 
