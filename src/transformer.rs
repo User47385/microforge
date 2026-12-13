@@ -1595,7 +1595,7 @@ fn rmsnorm_rows_batch(x: &[f32], w: &[f32], out: &mut [f32], n: usize, d: usize)
 
 /// Batched row-wise RMSNorm backward: `dx` assigned, `dw` accumulated (via
 /// per-chunk partials so the row parallelism stays race-free).
-fn rmsnorm_bwd_batch(
+pub(crate) fn rmsnorm_bwd_batch(
     x: &[f32],
     w: &[f32],
     dy: &[f32],
@@ -2894,7 +2894,38 @@ fn layer_forward_batch(
     if std::env::var_os("MFO_TIME").is_some() {
         eprintln!("[time] F{l} wo {:?}", t_wo.elapsed());
     }
+    let xmid_l = &ws.xmid[l * n * d..(l + 1) * n * d];
     let t_ffn = std::time::Instant::now();
+    #[cfg(feature = "gpu")]
+    let ffn_resident = crate::gpu::hip::resident_ready();
+    #[cfg(not(feature = "gpu"))]
+    let ffn_resident = false;
+    #[cfg(feature = "gpu")]
+    if ffn_resident
+        && crate::gpu::hip::ffn_forward(
+            l,
+            cfg.n_layers,
+            xmid_l,
+            out_block,
+            n,
+            f,
+            d,
+            &p[o.w1..o.w1 + f * d],
+            &p[o.w3..o.w3 + f * d],
+            &p[o.w2..o.w2 + d * f],
+            &p[o.n2..o.n2 + d],
+        )
+    {
+        if std::env::var_os("MFO_TIME").is_some() {
+            eprintln!("[time] F{l} ffn {:?}", t_ffn.elapsed());
+        }
+        return;
+    }
+    #[cfg(feature = "gpu")]
+    if ffn_resident {
+        eprintln!("显存常驻: FFN device 路径失败（显存是否足够？）");
+        std::process::exit(2);
+    }
     // --- SwiGLU FFN (norm fused into W1/W3) ----------------------------
     let xmid_l = &ws.xmid[l * n * d..(l + 1) * n * d];
     linear_fwd2_norm(
@@ -3108,6 +3139,44 @@ fn layer_backward_batch(
     rmsnorm_rows_batch(x_in, &p[o.n1..o.n1 + d], &mut ws.xn1, n, d);
 
     let t_ffn = std::time::Instant::now();
+    let mut ffn_done = false;
+    #[cfg(feature = "gpu")]
+    if crate::gpu::hip::resident_ready() {
+        let (_g_head, g_tail) = g.split_at_mut(o.n2);
+        let (g_dn2, g_rest) = g_tail.split_at_mut(d);
+        let base = o.w1 - (o.n2 + d);
+        let (gw1, rest) = g_rest[base..].split_at_mut(f * d);
+        let (gw3, rest2) = rest.split_at_mut(f * d);
+        let (gw2, _) = rest2.split_at_mut(d * f);
+        ffn_done = crate::gpu::hip::ffn_backward(
+            l,
+            cfg.n_layers,
+            dcur,
+            &mut ws.d_xmid,
+            g_dn2,
+            n,
+            f,
+            d,
+            xmid,
+            &p[o.n2..o.n2 + d],
+            &p[o.w1..o.w1 + f * d],
+            &p[o.w3..o.w3 + f * d],
+            &p[o.w2..o.w2 + d * f],
+            gw1,
+            gw3,
+            gw2,
+        );
+    }
+    #[cfg(feature = "gpu")]
+    let overlap = crate::gpu::gemm::enabled();
+    #[cfg(not(feature = "gpu"))]
+    let overlap = false;
+    #[cfg(feature = "gpu")]
+    if !ffn_done && crate::gpu::hip::resident_ready() {
+        eprintln!("显存常驻: FFN device 反向失败（前向激活不在 host，不能回退）");
+        std::process::exit(2);
+    }
+    if !ffn_done {
     // ---- FFN branch -------------------------------------------------------
     // `h` was kept per layer by the forward pass, so no SiLU recomputation.
     let h_l = &ws.h[l * n * f..(l + 1) * n * f];
@@ -3186,6 +3255,7 @@ fn layer_backward_batch(
         );
     }
 
+    }
     if std::env::var_os("MFO_TIME").is_some() {
         eprintln!("[time] L{l} ffn {:?}", t_ffn.elapsed());
     }

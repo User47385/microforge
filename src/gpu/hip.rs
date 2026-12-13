@@ -343,6 +343,47 @@ extern "C" __global__ void ce_bwd(
     }
 }
 
+extern "C" __global__ void rmsnorm_fwd_k(
+    const float* x, const float* gamma, float* out,
+    int rows, int d, float eps, int pad)
+{
+    (void)pad;
+    int row = blockIdx.x;
+    if (row >= rows) return;
+    int tid = threadIdx.x;
+    const float* xr = x + (long)row * d;
+    float* orow = out + (long)row * d;
+    __shared__ float red[256];
+    float ss = 0.f;
+    for (int i = tid; i < d; i += blockDim.x) ss += xr[i] * xr[i];
+    float inv = rsqrtf(bsum(red, ss) / (float)d + eps);
+    for (int i = tid; i < d; i += blockDim.x) orow[i] = xr[i] * inv * gamma[i];
+}
+
+extern "C" __global__ void silu_mul_k(const float* gate, const float* up, float* h, long n) {
+    long i = blockIdx.x * (long)blockDim.x + threadIdx.x;
+    long stride = (long)gridDim.x * blockDim.x;
+    for (; i < n; i += stride) {
+        float g = gate[i];
+        h[i] = (g / (1.f + __expf(-g))) * up[i];
+    }
+}
+
+extern "C" __global__ void silu_bwd_k(
+    const float* gate, const float* up, const float* dh,
+    float* da, float* dup, long n)
+{
+    long i = blockIdx.x * (long)blockDim.x + threadIdx.x;
+    long stride = (long)gridDim.x * blockDim.x;
+    for (; i < n; i += stride) {
+        float g = gate[i];
+        float sig = 1.f / (1.f + __expf(-g));
+        float silu = g * sig;
+        da[i] = dh[i] * up[i] * sig * (1.f + g * (1.f - sig));
+        dup[i] = dh[i] * silu;
+    }
+}
+
 "#;
 
 struct Ctx {
@@ -2569,4 +2610,226 @@ pub(crate) fn resident_path_check() -> std::result::Result<String, String> {
     }
     std::env::remove_var("MFO_GPU_RESIDENT");
     Ok(format!("常驻路径自检: 前向误差 {e:.3e}, AdamW+同步完成\n"))
+}
+
+// ---------------------------------------------------------------------------
+// Device-resident FFN activations (RMSNorm -> W1/W3 -> SiLU -> W2 -> residual)
+// ---------------------------------------------------------------------------
+
+struct LayerBufs {
+    xn2: *mut c_void,
+    gate: *mut c_void,
+    up: *mut c_void,
+    h: *mut c_void,
+}
+unsafe impl Send for LayerBufs {}
+unsafe impl Sync for LayerBufs {}
+
+struct FfnCache {
+    n: usize,
+    d: usize,
+    f: usize,
+    layers: Vec<LayerBufs>,
+    dffn: *mut c_void,
+    dgate: *mut c_void,
+    dup: *mut c_void,
+    tmp: *mut c_void,
+}
+unsafe impl Send for FfnCache {}
+unsafe impl Sync for FfnCache {}
+
+static FFN_CACHE: OnceLock<Mutex<Option<FfnCache>>> = OnceLock::new();
+
+fn ffn_cache() -> &'static Mutex<Option<FfnCache>> {
+    FFN_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+impl Ctx {
+    unsafe fn alloc_f32(&self, len: usize) -> Result<*mut c_void> {
+        let mut p: *mut c_void = std::ptr::null_mut();
+        if (self.rt.malloc)(&mut p, len * 4) != HIP_OK {
+            return Err(Error::msg("FFN 设备分配失败"));
+        }
+        Ok(p)
+    }
+
+    unsafe fn up(&self, dst: *mut c_void, src: &[f32]) -> Result<()> {
+        let e = (self.rt.memcpy)(dst, src.as_ptr() as *const c_void, src.len() * 4, MEMCPY_H2D);
+        if e != HIP_OK { return Err(Error::msg("FFN 上传失败")); }
+        Ok(())
+    }
+
+    unsafe fn down(&self, src: *mut c_void, dst: &mut [f32]) -> Result<()> {
+        let e = (self.rt.memcpy)(dst.as_mut_ptr() as *mut c_void, src, dst.len() * 4, MEMCPY_D2H);
+        if e != HIP_OK { return Err(Error::msg("FFN 下载失败")); }
+        Ok(())
+    }
+
+    unsafe fn gemm_dev3(
+        &self,
+        kind: &'static str,
+        m: usize,
+        n: usize,
+        k: usize,
+        a: *mut c_void,
+        b: *mut c_void,
+        c: *mut c_void,
+        add: bool,
+    ) -> Result<()> {
+        self.enqueue(kind, m, n, k, a, b, c, add)?;
+        self.sync()
+    }
+
+    unsafe fn ensure_ffn(&self, layers: usize, n: usize, d: usize, f: usize) -> Result<()> {
+        let mut g = ffn_cache().lock().unwrap();
+        let need = match g.as_ref() {
+            Some(c) if c.n == n && c.d == d && c.f == f && c.layers.len() == layers => false,
+            _ => true,
+        };
+        if !need { return Ok(()); }
+        let mut v = Vec::with_capacity(layers);
+        for _ in 0..layers {
+            v.push(LayerBufs {
+                xn2: self.alloc_f32(n * d)?,
+                gate: self.alloc_f32(n * f)?,
+                up: self.alloc_f32(n * f)?,
+                h: self.alloc_f32(n * f)?,
+            });
+        }
+        *g = Some(FfnCache {
+            n, d, f, layers: v,
+            dffn: self.alloc_f32(n * d)?,
+            dgate: self.alloc_f32(n * f)?,
+            dup: self.alloc_f32(n * f)?,
+            tmp: self.alloc_f32(n * d)?,
+        });
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ffn_forward(
+    l: usize, layers: usize, xmid: &[f32], out: &mut [f32], n: usize, f: usize, d: usize,
+    w1: &[f32], w3: &[f32], w2: &[f32], gamma: &[f32],
+) -> bool {
+    if !resident_ready() || !enabled() {
+        return false;
+    }
+    let (Some(w1d), Some(w3d), Some(w2d)) = (
+        resident_weight_ptr(w1), resident_weight_ptr(w3), resident_weight_ptr(w2),
+    ) else { return false; };
+    let r = with_ctx(|c| unsafe {
+        c.ensure_ffn(layers, n, d, f)?;
+        let g = ffn_cache().lock().unwrap();
+        let cache = g.as_ref().ok_or_else(|| Error::msg("FFN cache 未初始化"))?;
+        let xd = c.buffer(n * d * 4)?;
+        let gd = c.buffer(d * 4)?;
+        let od = c.buffer(n * d * 4)?;
+        let res = (|| {
+            c.up(xd, xmid)?;
+            c.up(gd, gamma)?;
+            let mut rows = n as i32;
+            let mut dd = d as i32;
+            let mut eps = 1e-6f32;
+            let mut pad = 0i32;
+            let mut xp = xd; let mut gp = gd; let mut op = cache.layers[l].xn2;
+            let mut args: [*mut c_void; 7] = [
+                &mut xp as *mut *mut c_void as *mut c_void,
+                &mut gp as *mut *mut c_void as *mut c_void,
+                &mut op as *mut *mut c_void as *mut c_void,
+                &mut rows as *mut i32 as *mut c_void,
+                &mut dd as *mut i32 as *mut c_void,
+                &mut eps as *mut f32 as *mut c_void,
+                &mut pad as *mut i32 as *mut c_void,
+            ];
+            c.launch_raw("rmsnorm_fwd_k", &mut args, n as u32, 128)?;
+            c.sync()?;
+            c.gemm_dev3("gemm_nt", n, f, d, cache.layers[l].xn2, w1d, cache.layers[l].gate, false)?;
+            c.gemm_dev3("gemm_nt", n, f, d, cache.layers[l].xn2, w3d, cache.layers[l].up, false)?;
+            let total = n * f;
+            let mut gp2 = cache.layers[l].gate;
+            let mut up2 = cache.layers[l].up;
+            let mut hp = cache.layers[l].h;
+            let mut nn = total as i64;
+            let mut sargs: [*mut c_void; 4] = [
+                &mut gp2 as *mut *mut c_void as *mut c_void,
+                &mut up2 as *mut *mut c_void as *mut c_void,
+                &mut hp as *mut *mut c_void as *mut c_void,
+                &mut nn as *mut i64 as *mut c_void,
+            ];
+            c.launch_raw("silu_mul_k", &mut sargs, ((total as u64 + 255) / 256).min(4096) as u32, 256)?;
+            c.sync()?;
+            c.up(od, xmid)?;
+            c.gemm_dev3("gemm_nt", n, d, f, cache.layers[l].h, w2d, od, true)?;
+            c.down(od, out)?;
+            let _ = pad;
+            Ok(())
+        })();
+        c.release(xd, n * d * 4);
+        c.release(gd, d * 4);
+        c.release(od, n * d * 4);
+        res
+    });
+    r.and_then(|x| x.ok()).is_some()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ffn_backward(
+    l: usize, layers: usize, dcur: &[f32], dxmid: &mut [f32], dgamma: &mut [f32],
+    n: usize, f: usize, d: usize, xmid: &[f32], gamma: &[f32],
+    w1: &[f32], w3: &[f32], w2: &[f32],
+    gw1: &mut [f32], gw3: &mut [f32], gw2: &mut [f32],
+) -> bool {
+    if !resident_ready() || !enabled() {
+        return false;
+    }
+    let (Some(w1d), Some(w3d), Some(w2d)) = (
+        resident_weight_ptr(w1), resident_weight_ptr(w3), resident_weight_ptr(w2),
+    ) else { return false; };
+    let (Some(g1d), Some(g3d), Some(g2d)) = (
+        resident_grad_ptr(gw1), resident_grad_ptr(gw3), resident_grad_ptr(gw2),
+    ) else { return false; };
+    let r = with_ctx(|c| unsafe {
+        c.ensure_ffn(layers, n, d, f)?;
+        let cache = ffn_cache().lock().unwrap();
+        let cc = cache.as_ref().ok_or_else(|| Error::msg("FFN cache 未初始化"))?;
+        let lay = &cc.layers[l];
+        let dd = c.buffer(n * d * 4)?;
+        let res = (|| {
+            c.up(dd, dcur)?;
+            c.gemm_dev3("gemm_tn", d, f, n, dd, lay.h, g2d, true)?; // dW2
+            c.gemm_dev3("gemm_nt", n, f, d, dd, w2d, cc.dffn, false)?; // dffn
+            let total = n * f;
+            let mut gp = lay.gate;
+            let mut up2 = lay.up;
+            let mut df = cc.dffn;
+            let mut da = cc.dgate;
+            let mut dup = cc.dup;
+            let mut nn = total as i64;
+            let mut args: [*mut c_void; 6] = [
+                &mut gp as *mut *mut c_void as *mut c_void,
+                &mut up2 as *mut *mut c_void as *mut c_void,
+                &mut df as *mut *mut c_void as *mut c_void,
+                &mut da as *mut *mut c_void as *mut c_void,
+                &mut dup as *mut *mut c_void as *mut c_void,
+                &mut nn as *mut i64 as *mut c_void,
+            ];
+            c.launch_raw("silu_bwd_k", &mut args, ((total as u64 + 255) / 256).min(4096) as u32, 256)?;
+            c.sync()?;
+            c.gemm_dev3("gemm_tn", f, d, n, cc.dgate, lay.xn2, g1d, true)?; // dW1
+            c.gemm_dev3("gemm_tn", f, d, n, cc.dup, lay.xn2, g3d, true)?; // dW3
+            c.gemm_dev3("gemm_nt", n, d, f, cc.dgate, w1d, cc.tmp, false)?;
+            c.gemm_dev3("gemm_nt", n, d, f, cc.dup, w3d, cc.tmp, true)?;
+            let mut dxn2 = vec![0.0f32; n * d];
+            c.down(cc.tmp, &mut dxn2)?;
+            crate::transformer::rmsnorm_bwd_batch(xmid, gamma, &dxn2, dxmid, dgamma, n, d);
+            for i in 0..n * d {
+                dxmid[i] += dcur[i];
+            }
+            Ok(())
+        })();
+        c.release(dd, n * d * 4);
+        res
+    });
+    r.and_then(|x| x.ok()).is_some()
 }
