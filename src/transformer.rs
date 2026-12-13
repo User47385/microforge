@@ -2395,7 +2395,7 @@ impl Transformer {
         let mut ws = Workspace::default();
         ws.ensure(&self.cfg, 1, seq, seq);
         ws.kv_len = 0;
-        forward_batch(&self.cfg, &self.params, &mut ws, tokens, 1, seq, 0)?;
+        forward_batch(&self.cfg, &self.params, &mut ws, tokens, 1, seq, 0, false)?;
         Ok(ws.logits.clone())
     }
 
@@ -2480,7 +2480,8 @@ impl Transformer {
         self.ws.ensure(&self.cfg, batch, seq, seq);
         self.ws.kv_len = 0;
         let t0 = std::time::Instant::now();
-        forward_batch(&self.cfg, &self.params, &mut self.ws, tokens, batch, seq, 0)?;
+        let skip_logits = crate::gpu::hip::resident_requested() && !self.cfg.tie_embeddings;
+        forward_batch(&self.cfg, &self.params, &mut self.ws, tokens, batch, seq, 0, skip_logits)?;
         let tf = t0.elapsed();
         let t1 = std::time::Instant::now();
         let r = self.backward_batch(tokens, targets, batch, seq);
@@ -2535,7 +2536,7 @@ impl Transformer {
         let mut ws = Workspace::default();
         ws.ensure(&self.cfg, 1, prompt.len(), self.cfg.max_seq);
         ws.kv_len = 0;
-        forward_batch(&self.cfg, &self.params, &mut ws, prompt, 1, prompt.len(), 0)?;
+        forward_batch(&self.cfg, &self.params, &mut ws, prompt, 1, prompt.len(), 0, false)?;
         let mut logits = ws.logits[(prompt.len() - 1) * vocab..].to_vec();
 
         while out.len() < target_len {
@@ -2546,7 +2547,7 @@ impl Transformer {
             }
             // Feed the token we just produced so the next prediction sees it.
             let pos = out.len() - 1;
-            forward_batch(&self.cfg, &self.params, &mut ws, &out[pos..pos + 1], 1, 1, pos)?;
+            forward_batch(&self.cfg, &self.params, &mut ws, &out[pos..pos + 1], 1, 1, pos, false)?;
             // The workspace logits buffer is sized for the prompt; a T=1 call
             // only fills the first row.
             logits = ws.logits[..vocab].to_vec();
@@ -2594,7 +2595,7 @@ impl Transformer {
         let mut ws = Workspace::default();
         ws.ensure(&self.cfg, 1, prompt.len(), self.cfg.max_seq);
         ws.kv_len = 0;
-        forward_batch(&self.cfg, &self.params, &mut ws, prompt, 1, prompt.len(), 0)?;
+        forward_batch(&self.cfg, &self.params, &mut ws, prompt, 1, prompt.len(), 0, false)?;
         let mut logits = ws.logits[(prompt.len() - 1) * vocab..].to_vec();
         while out.len() < target_len {
             let next = sample_from_logits(&logits, temperature, top_k, rng);
@@ -2604,7 +2605,7 @@ impl Transformer {
                 break;
             }
             let pos = out.len() - 1;
-            forward_batch(&self.cfg, &self.params, &mut ws, &out[pos..pos + 1], 1, 1, pos)?;
+            forward_batch(&self.cfg, &self.params, &mut ws, &out[pos..pos + 1], 1, 1, pos, false)?;
             logits = ws.logits[..vocab].to_vec();
         }
         Ok(out)
@@ -2643,7 +2644,7 @@ impl Transformer {
         ws.kv_len = 0;
         let mut last = Vec::new();
         for (i, &tok) in tokens.iter().enumerate() {
-            forward_batch(&self.cfg, &self.params, &mut ws, &[tok], 1, 1, i)?;
+            forward_batch(&self.cfg, &self.params, &mut ws, &[tok], 1, 1, i, false)?;
             last = ws.logits.clone();
         }
         Ok(last)
@@ -2665,6 +2666,7 @@ fn forward_batch(
     batch: usize,
     t: usize,
     pos_start: usize,
+    skip_logits: bool,
 ) -> Result<()> {
     let d = cfg.d_model;
     let nh = cfg.n_heads;
@@ -2729,6 +2731,9 @@ fn forward_batch(
         layer_forward_batch(cfg, params, l, ws, pos_start, batch, t);
     }
     ws.kv_len = end;
+    if skip_logits {
+        return Ok(());
+    }
 
     // Final RMSNorm and the untied output projection.
     let vocab = cfg.vocab_size;
@@ -3009,6 +3014,12 @@ impl Transformer {
                     }
                 }
             }
+        }
+        #[cfg(feature = "gpu")]
+        if !ce_done && crate::gpu::hip::resident_requested() && !cfg.tie_embeddings {
+            return Err(Error::msg(
+                "显存常驻: device CE 路径失败（检查 hip-check 的 CE 自检 / 显存）",
+            ));
         }
         if !ce_done {
             let loss_parts = softmax_ce_rows(&mut ws.logits, targets, vocab, inv_t);
