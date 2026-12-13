@@ -159,6 +159,18 @@ pub fn train(opts: &LmTrainOptions) -> Result<()> {
         let opt = AdamW::new(net.param_count(), opts.lr, opts.weight_decay)?;
         (net, opt, 0u64, f32::INFINITY, opts.seed, opts.seq_len)
     };
+    let mut resident_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut resident = false;
+    if crate::gpu::hip::resident_requested() {
+        resident_ranges = crate::transformer::resident_ranges(&net.cfg);
+        resident = crate::gpu::hip::resident_init(&mut net.params, &mut net.grads, &resident_ranges);
+        if resident {
+            println!(
+                "显存常驻训练: params/grads/AdamW 在 GPU，host 端只更新非投影参数（{} 个张量）",
+                resident_ranges.len()
+            );
+        }
+    }
 
     let mut loader = DataLoader::new(
         corpus.clone(),
@@ -190,6 +202,9 @@ pub fn train(opts: &LmTrainOptions) -> Result<()> {
         debug_assert_eq!(batch.seq_len, train_seq);
         let tz = std::time::Instant::now();
         net.zero_grads_fast();
+        if resident {
+            crate::gpu::hip::resident_zero_grads();
+        }
         let t_zero = tz.elapsed();
         // One fused pass over the whole batch: forward + backward for all
         // sequences at once, gradients accumulated as the sum over the batch.
@@ -200,7 +215,33 @@ pub fn train(opts: &LmTrainOptions) -> Result<()> {
         let inv = 1.0f32 / opts.batch_size as f32;
         opt.lr = cosine_lr(opts.lr, step, opts.warmup, start_step + opts.steps);
         let to = std::time::Instant::now();
-        let norm = opt.step_pre_scaled(&mut net.params, &net.grads, Some(opts.grad_clip), inv)?;
+        let norm = if resident {
+            let host_norm = crate::optim::global_norm_skip(&net.grads, &resident_ranges);
+            let dev_norm = crate::gpu::hip::resident_grad_norm();
+            let total = ((host_norm as f64).powi(2) + (dev_norm as f64).powi(2)).sqrt() as f32;
+            let clip = if total > opts.grad_clip && total > 0.0 {
+                opts.grad_clip / total
+            } else {
+                1.0
+            };
+            let (b1, b2) = opt.betas();
+            opt.step_masked(&mut net.params, &net.grads, inv * clip, &resident_ranges)?;
+            if !crate::gpu::hip::resident_step(
+                opt.lr,
+                opts.weight_decay,
+                b1,
+                b2,
+                opt.eps(),
+                opt.t(),
+                clip,
+                inv,
+            ) {
+                return Err(crate::error::Error::msg("显存常驻 AdamW 执行失败"));
+            }
+            total
+        } else {
+            opt.step_pre_scaled(&mut net.params, &net.grads, Some(opts.grad_clip), inv)?
+        };
         #[cfg(feature = "gpu")]
         crate::gpu::gemm::bump_param_generation();
         let t_opt = to.elapsed();
@@ -224,6 +265,9 @@ pub fn train(opts: &LmTrainOptions) -> Result<()> {
             );
         }
         if step % opts.save_every == 0 || i + 1 == opts.steps {
+            if resident {
+                crate::gpu::hip::resident_sync_params(&mut net.params);
+            }
             let ck = LlmCheckpoint::new(
                 &net,
                 &opt,

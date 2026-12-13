@@ -147,6 +147,45 @@ gemm_tn(int M,int N,int K,const float* __restrict__ A,const float* __restrict__ 
   for(int i=0;i<4;i++){int gr=row0+ty+i*TS;for(int j=0;j<4;j++){int gc=col0+tx+j*TS;
     if(gr<M&&gc<N){if(add)C[gr*N+gc]+=acc[i][j];else C[gr*N+gc]=acc[i][j];}}}
 }
+extern "C" __global__ void k_zero(float* p, long n) {
+    long i = blockIdx.x * blockDim.x + threadIdx.x;
+    long stride = (long)gridDim.x * blockDim.x;
+    for (; i < n; i += stride) p[i] = 0.f;
+}
+extern "C" __global__ void k_sumsq(const float* p, long n, float* out) {
+    long i = blockIdx.x * blockDim.x + threadIdx.x;
+    long stride = (long)gridDim.x * blockDim.x;
+    float s = 0.f;
+    for (; i < n; i += stride) s += p[i] * p[i];
+    __shared__ float sh[256];
+    int t = threadIdx.x;
+    sh[t] = s;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (t < off) sh[t] += sh[t + off];
+        __syncthreads();
+    }
+    if (t == 0) atomicAdd(out, sh[0]);
+}
+extern "C" __global__ void k_adamw(float* p, float* g, float* m, float* v, long n,
+                                   float lr, float wd, float b1, float b2,
+                                   float eps, float bc1, float bc2,
+                                   float clip, float scale) {
+    long i = blockIdx.x * blockDim.x + threadIdx.x;
+    long stride = (long)gridDim.x * blockDim.x;
+    for (; i < n; i += stride) {
+        float gi = g[i] * scale * clip;
+        float mi = b1 * m[i] + (1.f - b1) * gi;
+        float vi = b2 * v[i] + (1.f - b2) * gi * gi;
+        m[i] = mi;
+        v[i] = vi;
+        float mh = mi / bc1;
+        float vh = vi / bc2;
+        p[i] -= lr * (mh / (sqrtf(vh) + eps) + wd * p[i]);
+        g[i] = 0.f;
+    }
+}
+
 "#;
 
 struct Ctx {
@@ -1052,6 +1091,12 @@ fn hip_bwd_allowed(n: usize, o: usize, i: usize) -> bool {
 pub(crate) fn linear_fwd_multi(
     ws: &[&[f32]], x: &[f32], ys: &mut [&mut [f32]], n: usize, o: usize, i: usize,
 ) -> bool {
+    if resident_requested() {
+        for (w, y) in ws.iter().zip(ys.iter_mut()) {
+            if !linear_fwd(w, x, y, n, o, i) { return false; }
+        }
+        return true;
+    }
     if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[hip] linear_fwd_multi {n}x{o}x{i}"); }
     if !enabled() || !probe_ok() || ws.is_empty() || ws.len() != ys.len() { return false; }
     with_ctx(|c| unsafe { c.multi_nt(ws, x, ys, n, o, i) }).is_some_and(|r| r.is_ok())
@@ -1060,6 +1105,12 @@ pub(crate) fn linear_fwd_multi(
 pub(crate) fn linear_bwd_w_multi(
     gws: &mut [&mut [f32]], dys: &[&[f32]], x: &[f32], n: usize, o: usize, i: usize,
 ) -> bool {
+    if resident_requested() {
+        for (gw, dy) in gws.iter_mut().zip(dys.iter()) {
+            if !linear_bwd_w(gw, dy, x, n, o, i) { return false; }
+        }
+        return true;
+    }
     if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[hip] linear_bwd_w_multi {n}x{o}x{i}"); }
     if std::env::var("MFO_HIP_BWD_W").map(|v| v == "0").unwrap_or(false) { return false; }
     if !hip_bwd_allowed(n, o, i) { return false; }
@@ -1070,6 +1121,13 @@ pub(crate) fn linear_bwd_w_multi(
 
 pub(crate) fn linear_fwd(w: &[f32], x: &[f32], y: &mut [f32], n: usize, o: usize, i: usize) -> bool {
     if std::env::var("MFO_HIP_FWD").map(|v| v == "0").unwrap_or(false) { return false; }
+    if resident_requested() {
+        if let Some(bdev) = resident_weight_ptr(w) {
+            if !enabled() || !probe_ok() { return false; }
+            let r = with_ctx(|c| unsafe { c.gemm_a_dev_b("gemm_nt", n, o, i, x, bdev, y, false) });
+            return r.and_then(|x| x.ok()).is_some();
+        }
+    }
     if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[hip] linear_fwd {n}x{o}x{i}"); }
     if !enabled() || !probe_ok() {
         return false;
@@ -1078,6 +1136,20 @@ pub(crate) fn linear_fwd(w: &[f32], x: &[f32], y: &mut [f32], n: usize, o: usize
 }
 
 pub(crate) fn linear_bwd_x(w: &[f32], dy: &[f32], dx: &mut [f32], n: usize, o: usize, i: usize) -> bool {
+    if resident_requested() {
+        if let Some(bdev) = resident_weight_ptr(w) {
+            if !enabled() || !probe_ok() {
+                eprintln!("显存常驻模式：HIP 不可用，拒绝 CPU 回退以免读到过期 host 权重");
+                std::process::exit(2);
+            }
+            let r = with_ctx(|c| unsafe { c.gemm_a_dev_b("gemm_nn", n, i, o, dy, bdev, dx, false) });
+            if r.and_then(|x| x.ok()).is_some() {
+                return true;
+            }
+            eprintln!("显存常驻模式：bwd_x HIP 失败，退出避免错误训练");
+            std::process::exit(2);
+        }
+    }
     if std::env::var("MFO_HIP_BWD_X").map(|v| v == "0").unwrap_or(false) { return false; }
     if !hip_bwd_allowed(n, o, i) { return false; }
     if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[hip] linear_bwd_x {n}x{o}x{i}"); }
@@ -1088,6 +1160,20 @@ pub(crate) fn linear_bwd_x(w: &[f32], dy: &[f32], dx: &mut [f32], n: usize, o: u
 }
 
 pub(crate) fn linear_bwd_w(gw: &mut [f32], dy: &[f32], x: &[f32], n: usize, o: usize, i: usize) -> bool {
+    if resident_requested() {
+        if let Some(cdev) = resident_grad_ptr(gw) {
+            if !enabled() || !probe_ok() {
+                eprintln!("显存常驻模式：HIP 不可用，拒绝 CPU 回退");
+                std::process::exit(2);
+            }
+            let r = with_ctx(|c| unsafe { c.gemm_dev_c("gemm_tn", o, i, n, dy, x, cdev, true) });
+            if r.and_then(|x| x.ok()).is_some() {
+                return true;
+            }
+            eprintln!("显存常驻模式：bwd_w HIP 失败，退出避免错误训练");
+            std::process::exit(2);
+        }
+    }
     if std::env::var("MFO_HIP_BWD_W").map(|v| v == "0").unwrap_or(false) { return false; }
     if !hip_bwd_allowed(n, o, i) { return false; }
     if std::env::var_os("MFO_GPU_TRACE").is_some() { eprintln!("[hip] linear_bwd_w {n}x{o}x{i}"); }
@@ -1096,4 +1182,420 @@ pub(crate) fn linear_bwd_w(gw: &mut [f32], dy: &[f32], x: &[f32], n: usize, o: u
     }
     let add = !crate::transformer::fresh_grads();
     with_ctx(|c| c.gemm("gemm_tn", o, i, n, dy, x, gw, add, false)).is_some_and(|r| r.is_ok())
+}
+
+// ---------------------------------------------------------------------------
+// Device-resident training: parameters, gradients and AdamW state live in VRAM.
+// ---------------------------------------------------------------------------
+
+struct RTensor {
+    w: *mut c_void,
+    g: *mut c_void,
+    m: *mut c_void,
+    v: *mut c_void,
+    len: usize,
+}
+
+struct Resident {
+    tensors: Vec<RTensor>,
+    by_param: HashMap<(usize, usize), usize>,
+    by_grad: HashMap<(usize, usize), usize>,
+    scalar: *mut c_void,
+}
+
+unsafe impl Send for Resident {}
+unsafe impl Sync for Resident {}
+
+static RESIDENT: OnceLock<Mutex<Option<Resident>>> = OnceLock::new();
+
+fn res_global() -> &'static Mutex<Option<Resident>> {
+    RESIDENT.get_or_init(|| Mutex::new(None))
+}
+
+pub(crate) fn resident_requested() -> bool {
+    std::env::var("MFO_GPU_RESIDENT")
+        .map(|v| v != "0")
+        .unwrap_or(false)
+}
+
+impl Ctx {
+    unsafe fn launch_raw(
+        &self,
+        name: &'static str,
+        args: &mut [*mut c_void],
+        grid: u32,
+        block: u32,
+    ) -> Result<()> {
+        let f = self.kernel(name)?;
+        let e = (self.rt.launch)(
+            f,
+            grid.max(1),
+            1,
+            1,
+            block,
+            1,
+            1,
+            0,
+            std::ptr::null_mut(),
+            args.as_mut_ptr(),
+            std::ptr::null_mut(),
+        );
+        if e != HIP_OK {
+            return Err(Error::msg(format!(
+                "hip launch {name} 失败: {}",
+                err(&self.rt, e)
+            )));
+        }
+        Ok(())
+    }
+
+    unsafe fn dev_zero(&self, p: *mut c_void, len: usize) -> Result<()> {
+        let grid = ((len as u64 + 255) / 256).min(4096) as u32;
+        let mut pp = p;
+        let mut n = len as i64;
+        let mut args: [*mut c_void; 2] = [
+            &mut pp as *mut *mut c_void as *mut c_void,
+            &mut n as *mut i64 as *mut c_void,
+        ];
+        self.launch_raw("k_zero", &mut args, grid, 256)?;
+        self.sync()
+    }
+
+    unsafe fn dev_sumsq(&self, g: *mut c_void, len: usize, out: *mut c_void) -> Result<f32> {
+        let grid = ((len as u64 + 255) / 256).min(4096) as u32;
+        let mut gp = g;
+        let mut n = len as i64;
+        let mut op = out;
+        let mut args: [*mut c_void; 3] = [
+            &mut gp as *mut *mut c_void as *mut c_void,
+            &mut n as *mut i64 as *mut c_void,
+            &mut op as *mut *mut c_void as *mut c_void,
+        ];
+        self.launch_raw("k_sumsq", &mut args, grid, 256)?;
+        self.sync()?;
+        let mut sum = 0.0f32;
+        let e = (self.rt.memcpy)(
+            &mut sum as *mut f32 as *mut c_void,
+            out,
+            4,
+            MEMCPY_D2H,
+        );
+        if e != HIP_OK {
+            return Err(Error::msg("读取 grads 范数失败"));
+        }
+        Ok(sum)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn dev_adamw(
+        &self,
+        t: &RTensor,
+        lr: f32,
+        wd: f32,
+        b1: f32,
+        b2: f32,
+        eps: f32,
+        bc1: f32,
+        bc2: f32,
+        clip: f32,
+        scale: f32,
+    ) -> Result<()> {
+        let grid = ((t.len as u64 + 255) / 256).min(4096) as u32;
+        let mut p = t.w;
+        let mut g = t.g;
+        let mut m = t.m;
+        let mut v = t.v;
+        let mut n = t.len as i64;
+        let mut lr = lr;
+        let mut wd = wd;
+        let mut b1 = b1;
+        let mut b2 = b2;
+        let mut eps = eps;
+        let mut bc1 = bc1;
+        let mut bc2 = bc2;
+        let mut clip = clip;
+        let mut scale = scale;
+        let mut args: [*mut c_void; 14] = [
+            &mut p as *mut *mut c_void as *mut c_void,
+            &mut g as *mut *mut c_void as *mut c_void,
+            &mut m as *mut *mut c_void as *mut c_void,
+            &mut v as *mut *mut c_void as *mut c_void,
+            &mut n as *mut i64 as *mut c_void,
+            &mut lr as *mut f32 as *mut c_void,
+            &mut wd as *mut f32 as *mut c_void,
+            &mut b1 as *mut f32 as *mut c_void,
+            &mut b2 as *mut f32 as *mut c_void,
+            &mut eps as *mut f32 as *mut c_void,
+            &mut bc1 as *mut f32 as *mut c_void,
+            &mut bc2 as *mut f32 as *mut c_void,
+            &mut clip as *mut f32 as *mut c_void,
+            &mut scale as *mut f32 as *mut c_void,
+        ];
+        self.launch_raw("k_adamw", &mut args, grid, 256)
+    }
+
+    unsafe fn gemm_a_dev_b(
+        &self,
+        kind: &'static str,
+        m: usize,
+        n: usize,
+        k: usize,
+        a: &[f32],
+        b_dev: *mut c_void,
+        c: &mut [f32],
+        add: bool,
+    ) -> Result<()> {
+        let abytes = a.len() * 4;
+        let cbytes = c.len() * 4;
+        let ap = self.buffer(abytes)?;
+        let cp = self.buffer(cbytes)?;
+        let cleanup = |c: &Ctx| {
+            let _ = unsafe { c.release(ap, abytes) };
+            let _ = unsafe { c.release(cp, cbytes) };
+        };
+        let e = (self.rt.memcpy)(ap, a.as_ptr() as *const c_void, abytes, MEMCPY_H2D);
+        if e != HIP_OK {
+            cleanup(self);
+            return Err(Error::msg("上传激活失败"));
+        }
+        if add && (self.rt.memcpy)(cp, c.as_ptr() as *const c_void, cbytes, MEMCPY_H2D) != HIP_OK {
+            cleanup(self);
+            return Err(Error::msg("上传 C 失败"));
+        }
+        if let Err(e) = self.enqueue(kind, m, n, k, ap, b_dev, cp, add) {
+            cleanup(self);
+            return Err(e);
+        }
+        if let Err(e) = self.sync() {
+            cleanup(self);
+            return Err(e);
+        }
+        let e = (self.rt.memcpy)(c.as_mut_ptr() as *mut c_void, cp, cbytes, MEMCPY_D2H);
+        cleanup(self);
+        if e != HIP_OK {
+            return Err(Error::msg("下载激活失败"));
+        }
+        Ok(())
+    }
+
+    unsafe fn gemm_dev_c(
+        &self,
+        kind: &'static str,
+        m: usize,
+        n: usize,
+        k: usize,
+        a: &[f32],
+        b: &[f32],
+        c_dev: *mut c_void,
+        add: bool,
+    ) -> Result<()> {
+        let abytes = a.len() * 4;
+        let bbytes = b.len() * 4;
+        let ap = self.buffer(abytes)?;
+        let bp = self.buffer(bbytes)?;
+        let cleanup = |c: &Ctx| {
+            let _ = unsafe { c.release(ap, abytes) };
+            let _ = unsafe { c.release(bp, bbytes) };
+        };
+        if (self.rt.memcpy)(ap, a.as_ptr() as *const c_void, abytes, MEMCPY_H2D) != HIP_OK
+            || (self.rt.memcpy)(bp, b.as_ptr() as *const c_void, bbytes, MEMCPY_H2D) != HIP_OK
+        {
+            cleanup(self);
+            return Err(Error::msg("上传反向激活失败"));
+        }
+        if let Err(e) = self.enqueue(kind, m, n, k, ap, bp, c_dev, add) {
+            cleanup(self);
+            return Err(e);
+        }
+        let r = self.sync();
+        cleanup(self);
+        r
+    }
+}
+
+pub(crate) fn resident_init(
+    params: &mut [f32],
+    grads: &mut [f32],
+    ranges: &[(usize, usize)],
+) -> bool {
+    if !resident_requested() {
+        return false;
+    }
+    if !enabled() {
+        eprintln!("MFO_GPU_RESIDENT=1 但 HIP 后端不可用，回退普通路径");
+        return false;
+    }
+    let built = with_ctx(|c| -> Result<Resident> {
+        let mut tensors = Vec::with_capacity(ranges.len());
+        let mut by_param = HashMap::new();
+        let mut by_grad = HashMap::new();
+        unsafe {
+            for (idx, &(off, len)) in ranges.iter().enumerate() {
+                if len == 0 || off + len > params.len() || off + len > grads.len() {
+                    return Err(Error::msg("resident 参数范围越界"));
+                }
+                let mut w: *mut c_void = std::ptr::null_mut();
+                let mut g: *mut c_void = std::ptr::null_mut();
+                let mut m: *mut c_void = std::ptr::null_mut();
+                let mut v: *mut c_void = std::ptr::null_mut();
+                let bytes = len * 4;
+                if (c.rt.malloc)(&mut w, bytes) != HIP_OK
+                    || (c.rt.malloc)(&mut g, bytes) != HIP_OK
+                    || (c.rt.malloc)(&mut m, bytes) != HIP_OK
+                    || (c.rt.malloc)(&mut v, bytes) != HIP_OK
+                {
+                    return Err(Error::msg("显存不足以常驻参数/梯度/AdamW"));
+                }
+                if (c.rt.memcpy)(
+                    w,
+                    params[off..off + len].as_ptr() as *const c_void,
+                    bytes,
+                    MEMCPY_H2D,
+                ) != HIP_OK
+                {
+                    return Err(Error::msg("上传常驻权重失败"));
+                }
+                c.dev_zero(g, len)?;
+                c.dev_zero(m, len)?;
+                c.dev_zero(v, len)?;
+                let t = RTensor { w, g, m, v, len };
+                by_param.insert((params[off..off + len].as_ptr() as usize, len), idx);
+                by_grad.insert((grads[off..off + len].as_ptr() as usize, len), idx);
+                tensors.push(t);
+            }
+            let mut scalar: *mut c_void = std::ptr::null_mut();
+            if (c.rt.malloc)(&mut scalar, 4) != HIP_OK {
+                return Err(Error::msg("分配 norm 标量失败"));
+            }
+            Ok(Resident { tensors, by_param, by_grad, scalar })
+        }
+    });
+    match built {
+        Some(Ok(r)) => {
+            let n = r.tensors.len();
+            let bytes: usize = r.tensors.iter().map(|t| t.len * 16).sum();
+            *res_global().lock().unwrap() = Some(r);
+            eprintln!(
+                "显存常驻: {n} 个张量，params+grads+Adam 共 {:.2} GB",
+                bytes as f64 / 1e9
+            );
+            true
+        }
+        Some(Err(e)) => {
+            eprintln!("显存常驻初始化失败: {e}，回退普通路径");
+            false
+        }
+        None => false,
+    }
+}
+
+pub(crate) fn resident_zero_grads() {
+    if let Some(res) = res_global().lock().unwrap().as_ref() {
+        let _ = with_ctx(|c| -> Result<()> {
+            unsafe {
+                for t in &res.tensors {
+                    c.dev_zero(t.g, t.len)?;
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+pub(crate) fn resident_grad_norm() -> f32 {
+    let guard = match res_global().lock() {
+        Ok(g) => g,
+        Err(_) => return f32::NAN,
+    };
+    let res = match guard.as_ref() {
+        Some(r) => r,
+        None => return 0.0,
+    };
+    let out = with_ctx(|c| -> Result<f32> {
+        unsafe {
+            let mut total = 0.0f64;
+            for t in &res.tensors {
+                (c.rt.memcpy)(res.scalar, [0.0f32; 1].as_ptr() as *const c_void, 4, MEMCPY_H2D);
+                total += c.dev_sumsq(t.g, t.len, res.scalar)? as f64;
+            }
+            Ok(total.sqrt() as f32)
+        }
+    });
+    out.and_then(|r| r.ok()).unwrap_or(f32::NAN)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resident_step(
+    lr: f32,
+    wd: f32,
+    b1: f32,
+    b2: f32,
+    eps: f32,
+    t: u64,
+    clip: f32,
+    inv: f32,
+) -> bool {
+    let guard = match res_global().lock() {
+        Ok(g) => g,
+        Err(_) => return false,
+    };
+    let res = match guard.as_ref() {
+        Some(r) => r,
+        None => return false,
+    };
+    let bc1 = 1.0 - b1.powi(t as i32);
+    let bc2 = 1.0 - b2.powi(t as i32);
+    let r = with_ctx(|c| -> Result<()> {
+        unsafe {
+            for tens in &res.tensors {
+                c.dev_adamw(tens, lr, wd, b1, b2, eps, bc1, bc2, clip, inv)?;
+            }
+            c.sync()
+        }
+    });
+    r.and_then(|x| x.ok()).is_some()
+}
+
+pub(crate) fn resident_sync_params(params: &mut [f32]) {
+    let guard = match res_global().lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    let res = match guard.as_ref() {
+        Some(r) => r,
+        None => return,
+    };
+    let keys: Vec<(usize, usize)> = res.by_param.keys().copied().collect();
+    let _ = with_ctx(|c| -> Result<()> {
+        unsafe {
+            for key in &keys {
+                let idx = res.by_param[key];
+                let t = &res.tensors[idx];
+                let e = (c.rt.memcpy)(
+                    params[key.0..key.0 + t.len].as_mut_ptr() as *mut c_void,
+                    t.w,
+                    t.len * 4,
+                    MEMCPY_D2H,
+                );
+                if e != HIP_OK {
+                    return Err(Error::msg("下载常驻权重失败"));
+                }
+            }
+            Ok(())
+        }
+    });
+}
+
+fn resident_weight_ptr(w: &[f32]) -> Option<*mut c_void> {
+    let guard = res_global().lock().ok()?;
+    let res = guard.as_ref()?;
+    let idx = *res.by_param.get(&(w.as_ptr() as usize, w.len()))?;
+    Some(res.tensors[idx].w)
+}
+
+fn resident_grad_ptr(g: &[f32]) -> Option<*mut c_void> {
+    let guard = res_global().lock().ok()?;
+    let res = guard.as_ref()?;
+    let idx = *res.by_grad.get(&(g.as_ptr() as usize, g.len()))?;
+    Some(res.tensors[idx].g)
 }

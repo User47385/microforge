@@ -862,3 +862,107 @@ mod tests {
         assert_eq!(opt.t, 7);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Resident (device) training helpers: update only the host-side parameters.
+// ---------------------------------------------------------------------------
+
+/// L2 norm of gradients at every offset that is **not** covered by `skip`.
+pub fn global_norm_skip(grads: &[f32], skip: &[(usize, usize)]) -> f32 {
+    let mut ranges: Vec<(usize, usize)> = skip.iter().copied().filter(|&(_, l)| l > 0).collect();
+    ranges.sort_unstable();
+    let mut sum = 0.0f64;
+    let mut pos = 0usize;
+    for (off, len) in ranges {
+        let end = off.min(grads.len());
+        if end > pos {
+            for &g in &grads[pos..end] {
+                sum += (g as f64) * (g as f64);
+            }
+        }
+        pos = pos.max(end.saturating_add(len).min(grads.len()));
+    }
+    if pos < grads.len() {
+        for &g in &grads[pos..] {
+            sum += (g as f64) * (g as f64);
+        }
+    }
+    sum.sqrt() as f32
+}
+
+impl AdamW {
+    /// Optimizer step for the non-resident (host) parameters only.
+    ///
+    /// `scale` already folds in `1/batch` and the global clip coefficient.
+    /// Resident parameters keep their device copy; their host mirror is left
+    /// untouched until a checkpoint sync.
+    pub fn step_masked(
+        &mut self,
+        params: &mut [f32],
+        grads: &[f32],
+        scale: f32,
+        skip: &[(usize, usize)],
+    ) -> Result<()> {
+        self.validate()?;
+        let n = self.param_count();
+        if params.len() != n || grads.len() != n {
+            return Err(Error::msg("AdamW::step_masked 长度不匹配"));
+        }
+        if !(scale.is_finite() && scale >= 0.0) {
+            return Err(Error::msg("AdamW::step_masked scale 非法"));
+        }
+        let next_t = self
+            .t
+            .checked_add(1)
+            .ok_or_else(|| Error::msg("AdamW::step_masked: t 溢出"))?;
+        let b1 = self.beta1 as f64;
+        let b2 = self.beta2 as f64;
+        let bc1 = 1.0 - b1.powf(next_t as f64);
+        let bc2 = 1.0 - b2.powf(next_t as f64);
+        let mut ranges: Vec<(usize, usize)> = skip.iter().copied().filter(|&(_, l)| l > 0).collect();
+        ranges.sort_unstable();
+        let mut pos = 0usize;
+        let mut apply = |lo: usize, hi: usize, m: &mut [f32], v: &mut [f32]| {
+            if lo >= hi {
+                return;
+            }
+            adamw_apply(
+                &mut params[lo..hi],
+                &mut m[lo..hi],
+                &mut v[lo..hi],
+                &grads[lo..hi],
+                scale,
+                b1,
+                b2,
+                bc1,
+                bc2,
+                self.lr as f64,
+                self.eps as f64,
+                self.weight_decay as f64,
+            );
+        };
+        for (off, len) in ranges {
+            let lo = pos;
+            let hi = off.min(n);
+            if hi > lo {
+                apply(lo, hi, &mut self.m, &mut self.v);
+            }
+            pos = pos.max(hi.saturating_add(len).min(n));
+        }
+        if pos < n {
+            apply(pos, n, &mut self.m, &mut self.v);
+        }
+        self.t = next_t;
+        Ok(())
+    }
+
+    pub fn t(&self) -> u64 {
+        self.t
+    }
+    pub fn betas(&self) -> (f32, f32) {
+        (self.beta1, self.beta2)
+    }
+    pub fn eps(&self) -> f32 {
+        self.eps
+    }
+}

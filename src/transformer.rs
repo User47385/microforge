@@ -312,6 +312,18 @@ pub fn tensor_specs(cfg: &TransformerConfig) -> Vec<TensorSpec> {
     out
 }
 
+/// Parameter ranges (offset, len) whose GEMMs may live in device memory.
+///
+/// Embedding rows stay on the host (input lookup is CPU), while all projection
+/// matrices and the output head can be registered as resident.
+pub fn resident_ranges(cfg: &TransformerConfig) -> Vec<(usize, usize)> {
+    tensor_specs(cfg)
+        .into_iter()
+        .filter(|t| t.dims.len() == 2 && t.name != "token_embd.weight")
+        .map(|t| (t.offset, t.dims.iter().product()))
+        .collect()
+}
+
 /// Offsets of every matrix/gain inside one layer block./// Offsets of every matrix/gain inside one layer block.
 #[derive(Clone, Copy, Debug)]
 struct LayerOffsets {
