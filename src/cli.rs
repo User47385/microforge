@@ -191,6 +191,7 @@ pub fn dispatch(cmd: &str, args: &[String]) -> Result<()> {
         "gpu-check" => gpu_check(args),
         "hip-check" | "rocm-check" => hip_check(args),
         "cuda-check" | "nvidia-check" => cuda_check(args),
+        "musa-check" | "mthreads-check" => musa_check(args),
         "resident-check" => resident_check(args),
         "lazy" => cmd_lazy(args),
         "chat" => cmd_chat(args),
@@ -407,13 +408,27 @@ fn cmd_lazy(args: &[String]) -> Result<()> {
 }
 
 fn resident_check(_args: &[String]) -> Result<()> {
-    let report = crate::gpu::hip::resident_train_check().map_err(crate::error::Error::msg)?;
+    let report = match crate::gpu::backend::vendor() {
+        crate::gpu::backend::Vendor::Cuda => {
+            crate::gpu::cuda_resident::resident_train_check().map_err(crate::error::Error::msg)?
+        }
+        crate::gpu::backend::Vendor::Musa => {
+            crate::gpu::musa_resident::resident_train_check().map_err(crate::error::Error::msg)?
+        }
+        _ => crate::gpu::hip::resident_train_check().map_err(crate::error::Error::msg)?,
+    };
     println!("{report}");
     Ok(())
 }
 
 fn cuda_check(_args: &[String]) -> Result<()> {
-    let report = crate::gpu::cuda::gpu_check().map_err(crate::error::Error::msg)?;
+    let report = crate::gpu::cuda_resident::gpu_check().map_err(crate::error::Error::msg)?;
+    println!("{report}");
+    Ok(())
+}
+
+fn musa_check(_args: &[String]) -> Result<()> {
+    let report = crate::gpu::musa_resident::gpu_check().map_err(crate::error::Error::msg)?;
     println!("{report}");
     Ok(())
 }
@@ -587,7 +602,8 @@ pub fn print_help() {
   info      [--device cpu|gpu|gpu:N|cuda:N|musa:N|ascend:N|opencl:N|auto]   # 查看构建与设备可用性
   gpu-check                                                                # OpenCL GEMM/融合 kernel 自检（真机验证）
   hip-check                                                                # AMD HIP/ROCm GEMM 自检
-  cuda-check                                                               # NVIDIA CUDA GEMM 自检
+  cuda-check                                                               # NVIDIA CUDA resident 自检
+  musa-check                                                               # 摩尔线程 MUSA resident 自检
   resident-check                                                           # 显存常驻训练 vs 非常驻 HIP 路径的 loss/梯度/参数一致性
   lazy --in <文件夹> [--out runs/lazy] [--vocab 32768] [--threads N]       # 懒人模式：自动提取文本 -> BPE -> 分词
   --opt：优化2.0 = CPU 优化 + 自动 GPU（GEMM offload；真机 AMD 验证通过）。

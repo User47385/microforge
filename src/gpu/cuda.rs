@@ -5,7 +5,7 @@
 //! the device's compute capability, and dispatched through the CUDA driver API.
 //! OpenCL is no longer part of the automatic transformer path.
 
-#![allow(non_snake_case)]
+#![allow(non_snake_case, dead_code)]
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -133,8 +133,10 @@ fn nvrtc_libs() -> Vec<String> {
     let mut v = Vec::new();
     if let Ok(p) = std::env::var("MFO_NVRTC_LIB") { v.push(p); }
     for name in [
-        "libnvrtc.so", "libnvrtc.so.12", "libnvrtc.so.11.2", "libnvrtc.so.11.0",
+        "libnvrtc.so", "libnvrtc.so.13", "libnvrtc.so.12", "libnvrtc.so.11.2", "libnvrtc.so.11.0",
         "/usr/local/cuda/lib64/libnvrtc.so",
+        "/usr/local/cuda-13.0/lib64/libnvrtc.so",
+        "/usr/local/cuda-12.8/lib64/libnvrtc.so",
     ] {
         v.push(name.into());
     }

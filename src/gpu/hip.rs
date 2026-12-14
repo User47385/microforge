@@ -1680,6 +1680,7 @@ pub(crate) fn probe_ok() -> bool {
 /// * `MFO_HIP_BWD=cpu`  -> always CPU
 /// * `MFO_HIP_BWD=auto` (default) -> HIP only when the GEMM is large enough to
 ///   amortise the host<->device copies (small dW/dX are faster on CPU).
+#[allow(dead_code)]
 pub(crate) fn bwd_allowed_pub(n: usize, o: usize, i: usize) -> bool {
     hip_bwd_allowed(n, o, i)
 }
@@ -2033,6 +2034,12 @@ pub(crate) fn resident_init(
     v_host: &mut [f32],
     ranges: &[(usize, usize)],
 ) -> bool {
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Cuda {
+        return crate::gpu::cuda_resident::resident_init(params, grads, m_host, v_host, ranges);
+    }
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Musa {
+        return crate::gpu::musa_resident::resident_init(params, grads, m_host, v_host, ranges);
+    }
     if !resident_requested() {
         return false;
     }
@@ -2160,10 +2167,24 @@ fn bf16_to_f32(b: u16) -> f32 {
 }
 
 pub(crate) fn resident_ready() -> bool {
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Cuda {
+        return crate::gpu::cuda_resident::resident_ready();
+    }
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Musa {
+        return crate::gpu::musa_resident::resident_ready();
+    }
     res_global().lock().map(|g| g.is_some()).unwrap_or(false)
 }
 
 pub(crate) fn resident_zero_grads() {
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Cuda {
+        crate::gpu::cuda_resident::resident_zero_grads();
+        return;
+    }
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Musa {
+        crate::gpu::musa_resident::resident_zero_grads();
+        return;
+    }
     if let Some(res) = res_global().lock().unwrap().as_ref() {
         let _ = with_ctx(|c| -> Result<()> {
             unsafe {
@@ -2177,6 +2198,12 @@ pub(crate) fn resident_zero_grads() {
 }
 
 pub(crate) fn resident_grad_norm() -> f32 {
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Cuda {
+        return crate::gpu::cuda_resident::resident_grad_norm();
+    }
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Musa {
+        return crate::gpu::musa_resident::resident_grad_norm();
+    }
     let guard = match res_global().lock() {
         Ok(g) => g,
         Err(_) => return f32::NAN,
@@ -2216,6 +2243,12 @@ pub(crate) fn resident_step(
     clip: f32,
     inv: f32,
 ) -> bool {
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Cuda {
+        return crate::gpu::cuda_resident::resident_step(lr, wd, b1, b2, eps, t, clip, inv);
+    }
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Musa {
+        return crate::gpu::musa_resident::resident_step(lr, wd, b1, b2, eps, t, clip, inv);
+    }
     let guard = match res_global().lock() {
         Ok(g) => g,
         Err(_) => return false,
@@ -2246,6 +2279,14 @@ pub(crate) fn resident_sync_state(
     m_host: &mut [f32],
     v_host: &mut [f32],
 ) {
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Cuda {
+        crate::gpu::cuda_resident::resident_sync_state(params, m_host, v_host);
+        return;
+    }
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Musa {
+        crate::gpu::musa_resident::resident_sync_state(params, m_host, v_host);
+        return;
+    }
     let guard = match res_global().lock() {
         Ok(g) => g,
         Err(_) => return,
@@ -2289,6 +2330,14 @@ pub(crate) fn resident_sync_state(
 }
 
 pub(crate) fn resident_sync_params(params: &mut [f32]) {
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Cuda {
+        crate::gpu::cuda_resident::resident_sync_params(params);
+        return;
+    }
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Musa {
+        crate::gpu::musa_resident::resident_sync_params(params);
+        return;
+    }
     let guard = match res_global().lock() {
         Ok(g) => g,
         Err(_) => return,
@@ -2404,6 +2453,12 @@ pub(crate) fn attention_fwd(
     q: &[f32], out: &mut [f32], k: &[f32], v: &[f32],
     b: usize, t: usize, cap: usize, d: usize, nh: usize, hd: usize, scale: f32,
 ) -> bool {
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Cuda {
+        return crate::gpu::cuda_resident::attention_fwd(q, out, k, v, b, t, cap, d, nh, hd, scale);
+    }
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Musa {
+        return crate::gpu::musa_resident::attention_fwd(q, out, k, v, b, t, cap, d, nh, hd, scale);
+    }
     if !enabled() || !probe_ok() {
         return false;
     }
@@ -2548,6 +2603,12 @@ pub(crate) fn attention_bwd(
     dq: &mut [f32], dk: &mut [f32], dv: &mut [f32],
     b: usize, t: usize, cap: usize, d: usize, nh: usize, hd: usize, scale: f32,
 ) -> bool {
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Cuda {
+        return crate::gpu::cuda_resident::attention_bwd(q, dctx, k, v, dq, dk, dv, b, t, cap, d, nh, hd, scale);
+    }
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Musa {
+        return crate::gpu::musa_resident::attention_bwd(q, dctx, k, v, dq, dk, dv, b, t, cap, d, nh, hd, scale);
+    }
     if !enabled() || !probe_ok() {
         return false;
     }
@@ -2770,6 +2831,12 @@ pub(crate) fn logits_ce_device(
     d: usize,
     inv_t: f32,
 ) -> Option<Vec<f64>> {
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Cuda {
+        return crate::gpu::cuda_resident::logits_ce_device(xh, w, targets, n, vocab, d, inv_t);
+    }
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Musa {
+        return crate::gpu::musa_resident::logits_ce_device(xh, w, targets, n, vocab, d, inv_t);
+    }
     if !resident_requested() || !enabled() || !probe_ok() || n == 0 || vocab == 0 {
         return None;
     }
@@ -2851,6 +2918,12 @@ pub(crate) fn logits_ce_device(
 
 /// dW = dlogits^T · xh, accumulated directly into the resident gradient.
 pub(crate) fn bwd_w_from_dlogits(gw: &mut [f32], xh: &[f32], n: usize, vocab: usize, d: usize) -> bool {
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Cuda {
+        return crate::gpu::cuda_resident::bwd_w_from_dlogits(gw, xh, n, vocab, d);
+    }
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Musa {
+        return crate::gpu::musa_resident::bwd_w_from_dlogits(gw, xh, n, vocab, d);
+    }
     if !resident_requested() || !enabled() {
         return false;
     }
@@ -2872,6 +2945,12 @@ pub(crate) fn bwd_w_from_dlogits(gw: &mut [f32], xh: &[f32], n: usize, vocab: us
 
 /// tmp = dlogits · Wout (gradient wrt final-norm output), downloaded to host.
 pub(crate) fn bwd_x_from_dlogits(w: &[f32], tmp: &mut [f32], n: usize, vocab: usize, d: usize) -> bool {
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Cuda {
+        return crate::gpu::cuda_resident::bwd_x_from_dlogits(w, tmp, n, vocab, d);
+    }
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Musa {
+        return crate::gpu::musa_resident::bwd_x_from_dlogits(w, tmp, n, vocab, d);
+    }
     if !resident_requested() || !enabled() {
         return false;
     }
@@ -3172,6 +3251,12 @@ pub(crate) fn ffn_forward(
     l: usize, layers: usize, xmid: &[f32], out: &mut [f32], n: usize, f: usize, d: usize,
     w1: &[f32], w3: &[f32], w2: &[f32], gamma: &[f32],
 ) -> bool {
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Cuda {
+        return crate::gpu::cuda_resident::ffn_forward(l, layers, xmid, out, n, f, d, w1, w3, w2, gamma);
+    }
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Musa {
+        return crate::gpu::musa_resident::ffn_forward(l, layers, xmid, out, n, f, d, w1, w3, w2, gamma);
+    }
     if !resident_ready() || !enabled() {
         return false;
     }
@@ -3264,6 +3349,12 @@ pub(crate) fn ffn_backward(
     w1: &[f32], w3: &[f32], w2: &[f32],
     gw1: &mut [f32], gw3: &mut [f32], gw2: &mut [f32],
 ) -> bool {
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Cuda {
+        return crate::gpu::cuda_resident::ffn_backward(l, layers, dcur, dxmid, dgamma, n, f, d, xmid, gamma, w1, w3, w2, gw1, gw3, gw2);
+    }
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Musa {
+        return crate::gpu::musa_resident::ffn_backward(l, layers, dcur, dxmid, dgamma, n, f, d, xmid, gamma, w1, w3, w2, gw1, gw3, gw2);
+    }
     if !resident_ready() || !enabled() {
         return false;
     }
@@ -3527,6 +3618,12 @@ pub(crate) fn attention_forward_resident(
     n: usize, d: usize, nh: usize, hd: usize, b: usize, t: usize, cap: usize,
     wq: &[f32], wk: &[f32], wv: &[f32], wo: &[f32], gamma1: &[f32],
 ) -> bool {
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Cuda {
+        return crate::gpu::cuda_resident::attention_forward_resident(l, layers, x_in, out_xmid, cos, sin, n, d, nh, hd, b, t, cap, wq, wk, wv, wo, gamma1);
+    }
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Musa {
+        return crate::gpu::musa_resident::attention_forward_resident(l, layers, x_in, out_xmid, cos, sin, n, d, nh, hd, b, t, cap, wq, wk, wv, wo, gamma1);
+    }
     if !resident_ready() || !enabled() || cap != t {
         return false;
     }
@@ -3612,6 +3709,12 @@ pub(crate) fn attention_backward_resident(
     wq: &[f32], wk: &[f32], wv: &[f32], wo: &[f32],
     gwq: &mut [f32], gwk: &mut [f32], gwv: &mut [f32], gwo: &mut [f32],
 ) -> bool {
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Cuda {
+        return crate::gpu::cuda_resident::attention_backward_resident(l, layers, d_xmid, dx_in, dgamma1, cos, sin, n, d, nh, hd, b, t, cap, x_in, gamma1, wq, wk, wv, wo, gwq, gwk, gwv, gwo);
+    }
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Musa {
+        return crate::gpu::musa_resident::attention_backward_resident(l, layers, d_xmid, dx_in, dgamma1, cos, sin, n, d, nh, hd, b, t, cap, x_in, gamma1, wq, wk, wv, wo, gwq, gwk, gwv, gwo);
+    }
     if !resident_ready() || !enabled() || cap != t {
         return false;
     }
@@ -3686,6 +3789,12 @@ pub(crate) fn attention_backward_resident(
 /// Runs the same batch twice: once through the non-resident HIP path and once
 /// through the device-resident path, then compares loss and post-AdamW params.
 pub(crate) fn resident_train_check() -> std::result::Result<String, String> {
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Cuda {
+        return crate::gpu::cuda_resident::resident_train_check();
+    }
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Musa {
+        return crate::gpu::musa_resident::resident_train_check();
+    }
     std::env::set_var("MFO_GPU_BACKEND", "hip");
     std::env::set_var("MFO_GPU_RESIDENT", "1");
     std::env::set_var("MFO_GPU_ATTN", "1");

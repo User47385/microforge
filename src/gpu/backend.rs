@@ -15,6 +15,7 @@ use std::sync::Mutex;
 pub(crate) enum Vendor {
     Hip,
     Cuda,
+    Musa,
     Ascend,
     Cpu,
 }
@@ -38,6 +39,7 @@ fn detect() -> Vendor {
     match std::env::var("MFO_GPU_BACKEND").ok().as_deref() {
         Some("hip") | Some("rocm") | Some("amd") => Vendor::Hip,
         Some("cuda") | Some("nvidia") => Vendor::Cuda,
+        Some("musa") | Some("mthreads") => Vendor::Musa,
         Some("ascend") | Some("npu") => Vendor::Ascend,
         Some("cpu") => Vendor::Cpu,
         Some("opencl") => Vendor::Cpu,
@@ -46,6 +48,8 @@ fn detect() -> Vendor {
                 Vendor::Hip
             } else if crate::gpu::cuda::libs_present() {
                 Vendor::Cuda
+            } else if crate::gpu::musa_resident::libs_present() {
+                Vendor::Musa
             } else if ascend_present() {
                 Vendor::Ascend
             } else {
@@ -63,6 +67,7 @@ pub(crate) fn vendor() -> Vendor {
             let name = match v {
                 Vendor::Hip => "hip",
                 Vendor::Cuda => "cuda",
+                Vendor::Musa => "musa",
                 Vendor::Ascend => "ascend",
                 Vendor::Cpu => "cpu",
             };
@@ -82,7 +87,8 @@ pub(crate) fn opencl_active() -> bool {
 pub(crate) fn enabled() -> bool {
     match vendor() {
         Vendor::Hip => crate::gpu::hip::enabled(),
-        Vendor::Cuda => crate::gpu::cuda::enabled(),
+        Vendor::Cuda => crate::gpu::cuda_resident::enabled(),
+        Vendor::Musa => crate::gpu::musa_resident::enabled(),
         Vendor::Ascend => {
             let mut w = WARNED.lock().unwrap();
             if !*w {
@@ -98,7 +104,8 @@ pub(crate) fn enabled() -> bool {
 pub(crate) fn linear_fwd(w: &[f32], x: &[f32], y: &mut [f32], n: usize, o: usize, i: usize) -> bool {
     match vendor() {
         Vendor::Hip => crate::gpu::hip::linear_fwd(w, x, y, n, o, i),
-        Vendor::Cuda => crate::gpu::cuda::linear_fwd(w, x, y, n, o, i),
+        Vendor::Cuda => crate::gpu::cuda_resident::linear_fwd(w, x, y, n, o, i),
+        Vendor::Musa => crate::gpu::musa_resident::linear_fwd(w, x, y, n, o, i),
         _ => false,
     }
 }
@@ -106,7 +113,8 @@ pub(crate) fn linear_fwd(w: &[f32], x: &[f32], y: &mut [f32], n: usize, o: usize
 pub(crate) fn linear_bwd_x(w: &[f32], dy: &[f32], dx: &mut [f32], n: usize, o: usize, i: usize) -> bool {
     match vendor() {
         Vendor::Hip => crate::gpu::hip::linear_bwd_x(w, dy, dx, n, o, i),
-        Vendor::Cuda => crate::gpu::cuda::linear_bwd_x(w, dy, dx, n, o, i),
+        Vendor::Cuda => crate::gpu::cuda_resident::linear_bwd_x(w, dy, dx, n, o, i),
+        Vendor::Musa => crate::gpu::musa_resident::linear_bwd_x(w, dy, dx, n, o, i),
         _ => false,
     }
 }
@@ -114,7 +122,8 @@ pub(crate) fn linear_bwd_x(w: &[f32], dy: &[f32], dx: &mut [f32], n: usize, o: u
 pub(crate) fn linear_bwd_w(gw: &mut [f32], dy: &[f32], x: &[f32], n: usize, o: usize, i: usize) -> bool {
     match vendor() {
         Vendor::Hip => crate::gpu::hip::linear_bwd_w(gw, dy, x, n, o, i),
-        Vendor::Cuda => crate::gpu::cuda::linear_bwd_w(gw, dy, x, n, o, i),
+        Vendor::Cuda => crate::gpu::cuda_resident::linear_bwd_w(gw, dy, x, n, o, i),
+        Vendor::Musa => crate::gpu::musa_resident::linear_bwd_w(gw, dy, x, n, o, i),
         _ => false,
     }
 }
@@ -126,7 +135,7 @@ pub(crate) fn linear_fwd_multi(
         Vendor::Hip => crate::gpu::hip::linear_fwd_multi(ws, x, ys, n, o, i),
         Vendor::Cuda => {
             for (w, y) in ws.iter().zip(ys.iter_mut()) {
-                if !crate::gpu::cuda::linear_fwd(w, x, y, n, o, i) {
+                if !crate::gpu::cuda_resident::linear_fwd(w, x, y, n, o, i) {
                     return false;
                 }
             }
@@ -143,7 +152,7 @@ pub(crate) fn linear_bwd_w_multi(
         Vendor::Hip => crate::gpu::hip::linear_bwd_w_multi(gws, dys, x, n, o, i),
         Vendor::Cuda => {
             for (gw, dy) in gws.iter_mut().zip(dys.iter()) {
-                if !crate::gpu::cuda::linear_bwd_w(gw, dy, x, n, o, i) {
+                if !crate::gpu::cuda_resident::linear_bwd_w(gw, dy, x, n, o, i) {
                     return false;
                 }
             }

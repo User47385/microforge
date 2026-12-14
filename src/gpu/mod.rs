@@ -22,6 +22,8 @@ mod driver;
 mod ascend;
 pub(crate) mod gemm;
 pub(crate) mod hip;
+pub(crate) mod cuda_resident;
+pub(crate) mod musa_resident;
 pub(crate) mod cuda;
 pub(crate) mod backend;
 mod opencl;

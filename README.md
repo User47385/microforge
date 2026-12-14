@@ -573,3 +573,26 @@ mforge --no-admin gpu-check   # 有 GPU 时
 - `MFO_ATTN_FP32=1`：attention 反向 p/ds 矩阵改用 fp32（默认 t>=128 时用 fp16，省一半带宽）。
 - `MFO_ADAM_FP32=1`：AdamW m/v 强制 fp32（默认参数量 >=100M 时用 bf16，m/v 带宽减半）。
 - `MFO_GPU_TRACE=1`：打印 hipBLAS/attention kernel 阶段，调试用，正常训练建议关闭。
+
+## 摩尔线程 MUSA（MTT S4000 / mp_22）
+
+同一份 Linux 二进制同时支持 HIP / CUDA / MUSA；MUSA 走 **MUSA Driver API + MTRTC 运行时编译 + muBLAS + resident 训练**。
+
+要求（缺一不可）：
+- 匹配版本的 MUSA Linux Driver（`mthreads-gmi` 能看到卡）
+- MUSA Toolkit（提供 `/usr/local/musa/include`、`libmtrtc.so`、`libmublas.so`）
+- S4000 使用 `mp_22`（默认；可用 `MFO_MUSA_ARCH=mp_22` 指定）
+- MUSA 驱动、运行时、Toolkit 版本必须匹配；版本错配可能不报错但算错数
+
+检查与训练：
+```bash
+export MFO_GPU_BACKEND=musa
+./mforge --no-admin musa-check          # 设备名、muBLAS/GEMM 误差、resident 自检
+./mforge --no-admin resident-check      # tiny 模型 resident vs 参考
+MFO_GPU_ONLY=1 MFO_GPU_SPLIT=1.0 MFO_GPU_ATTN=1 MFO_GPU_MULTI=1 \
+MFO_GPU_RESIDENT=1 MFO_TIME=1 \
+timeout 180 ./mforge --no-admin lm-train ... --steps 1
+```
+
+可覆盖路径：
+`MFO_MUSA_LIB`、`MFO_MUSA_LIB_DIR`、`MFO_MTRTC_LIB`、`MFO_MUBLAS_LIB`、`MFO_MUSA_INCLUDE`、`MFO_MUSA_ARCH`、`MFO_MUSA_WCACHE_MB`。
