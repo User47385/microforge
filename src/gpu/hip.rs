@@ -2868,7 +2868,7 @@ pub(crate) fn bwd_w_from_dlogits(gw: &mut [f32], xh: &[f32], n: usize, vocab: us
     };
     let DSlot(dl, _, _, _) = slot;
     with_ctx(|c| unsafe {
-        c.gemm_dev_a_host_b("gemm_tn", vocab, d, n, dl, xh, gdev, true)
+        c.gemm_dev_a_host_b("gemm_tn", vocab, d, n, dl, xh, gdev, false)
     })
     .and_then(|r| r.ok())
     .is_some()
@@ -3285,7 +3285,7 @@ pub(crate) fn ffn_backward(
         let dd = c.buffer(n * d * 4)?;
         let res = (|| {
             c.up(dd, dcur)?;
-            c.gemm_dev3_async("gemm_tn", d, f, n, dd, lay.h, g2d, true)?; // dW2
+            c.gemm_dev3_async("gemm_tn", d, f, n, dd, lay.h, g2d, false)?; // dW2
             c.gemm_dev3_async("gemm_nn", n, f, d, dd, w2d, cc.dffn, false)?; // dffn
             let total = n * f;
             let mut gp = lay.gate;
@@ -3303,8 +3303,8 @@ pub(crate) fn ffn_backward(
                 &mut nn as *mut i64 as *mut c_void,
             ];
             c.launch_raw("silu_bwd_k", &mut args, ((total as u64 + 255) / 256).min(4096) as u32, 256)?;
-            c.gemm_dev3_async("gemm_tn", f, d, n, cc.dgate, lay.xn2, g1d, true)?; // dW1
-            c.gemm_dev3_async("gemm_tn", f, d, n, cc.dup, lay.xn2, g3d, true)?; // dW3
+            c.gemm_dev3_async("gemm_tn", f, d, n, cc.dgate, lay.xn2, g1d, false)?; // dW1
+            c.gemm_dev3_async("gemm_tn", f, d, n, cc.dup, lay.xn2, g3d, false)?; // dW3
             c.gemm_dev3_async("gemm_nn", n, d, f, cc.dgate, w1d, cc.tmp, false)?;
             c.gemm_dev3_async("gemm_nn", n, d, f, cc.dup, w3d, cc.tmp, true)?;
             c.sync()?;
@@ -3640,7 +3640,7 @@ pub(crate) fn attention_backward_resident(
             c.up(cob, cos)?;
             c.up(sib, sin)?;
             // dWo = d_xmid^T · ctx
-            c.gemm_dev3_async("gemm_tn", d, d, n, dd, lay.ctx, god, true)?;
+            c.gemm_dev3_async("gemm_tn", d, d, n, dd, lay.ctx, god, false)?;
             // d_ctx = d_xmid · Wo^T
             c.gemm_dev3_async("gemm_nn", n, d, d, dd, od, cc.dctx, false)?;
             let scale = 1.0f32 / (hd as f32).sqrt();
@@ -3651,9 +3651,9 @@ pub(crate) fn attention_backward_resident(
             )?;
             c.rope_dev(cc.dq, cc.dk, cob, sib, n, t, nh, hd / 2, d, true)?;
             // dWq/dWk/dWv
-            c.gemm_dev3_async("gemm_tn", d, d, n, cc.dq, lay.xn1, gqd, true)?;
-            c.gemm_dev3_async("gemm_tn", d, d, n, cc.dk, lay.xn1, gkd, true)?;
-            c.gemm_dev3_async("gemm_tn", d, d, n, cc.dv, lay.xn1, gvd, true)?;
+            c.gemm_dev3_async("gemm_tn", d, d, n, cc.dq, lay.xn1, gqd, false)?;
+            c.gemm_dev3_async("gemm_tn", d, d, n, cc.dk, lay.xn1, gkd, false)?;
+            c.gemm_dev3_async("gemm_tn", d, d, n, cc.dv, lay.xn1, gvd, false)?;
             // d_xn1 = dq·Wq^T + dk·Wk^T + dv·Wv^T
             c.gemm_dev3_async("gemm_nn", n, d, d, cc.dq, qd, cc.dxn1, false)?;
             c.gemm_dev3_async("gemm_nn", n, d, d, cc.dk, kd, cc.dxn1, true)?;

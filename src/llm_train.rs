@@ -210,7 +210,13 @@ pub fn train(opts: &LmTrainOptions) -> Result<()> {
         let tz = std::time::Instant::now();
         net.zero_grads_fast();
         if resident {
-            crate::gpu::hip::resident_zero_grads();
+            // Every resident weight produces exactly one dW per step and the
+            // device backward now overwrites it (beta=0), so a full 3GB grad
+            // zero pass is unnecessary.  MFO_SAFE_ZERO restores the old
+            // behaviour for debugging.
+            if std::env::var_os("MFO_SAFE_ZERO").is_some() {
+                crate::gpu::hip::resident_zero_grads();
+            }
         }
         let t_zero = tz.elapsed();
         // One fused pass over the whole batch: forward + backward for all
