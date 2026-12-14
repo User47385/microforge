@@ -626,6 +626,57 @@ extern "C" __global__ void rope_k(
     }
 }
 
+__device__ inline unsigned short f2bf16(float x) {
+    unsigned u = __float_as_uint(x);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (unsigned short)(u >> 16);
+}
+__device__ inline float bf16_to_f32(unsigned short b) {
+    return __uint_as_float((unsigned)b << 16);
+}
+extern "C" __global__ void k_adamw_bf16(float* p, float* g, unsigned short* m,
+                                        unsigned short* v, long n,
+                                        float lr, float wd, float b1, float b2,
+                                        float eps, float bc1, float bc2,
+                                        float clip, float scale) {
+    long n4 = n >> 2;
+    float4* p4 = (float4*)p;
+    float4* g4 = (float4*)g;
+    unsigned short* m2 = m;
+    unsigned short* v2 = v;
+    long i = blockIdx.x * (long)blockDim.x + threadIdx.x;
+    long stride = (long)gridDim.x * blockDim.x;
+    for (; i < n4; i += stride) {
+        float4 pv = p4[i], gv = g4[i];
+        unsigned short* ms = m2 + (i << 2);
+        unsigned short* vs = v2 + (i << 2);
+        for (int c = 0; c < 4; c++) {
+            float gi = reinterpret_cast<float*>(&gv)[c] * scale * clip;
+            float mi = b1 * bf16_to_f32(ms[c]) + (1.f - b1) * gi;
+            float vi = b2 * bf16_to_f32(vs[c]) + (1.f - b2) * gi * gi;
+            ms[c] = f2bf16(mi);
+            vs[c] = f2bf16(vi);
+            float mh = mi / bc1;
+            float vh = vi / bc2;
+            float pi = reinterpret_cast<float*>(&pv)[c];
+            reinterpret_cast<float*>(&pv)[c] = pi - lr * (mh * rsqrtf(vh + eps * eps) + wd * pi);
+            reinterpret_cast<float*>(&gv)[c] = 0.f;
+        }
+        p4[i] = pv; g4[i] = gv;
+    }
+    long tail = n4 << 2;
+    for (long j = tail + blockIdx.x * blockDim.x + threadIdx.x; j < n; j += stride) {
+        float gi = g[j] * scale * clip;
+        float mi = b1 * bf16_to_f32(m2[j]) + (1.f - b1) * gi;
+        float vi = b2 * bf16_to_f32(v2[j]) + (1.f - b2) * gi * gi;
+        m2[j] = f2bf16(mi);
+        v2[j] = f2bf16(vi);
+        float mh = mi / bc1;
+        float vh = vi / bc2;
+        p[j] -= lr * (mh * rsqrtf(vh + eps * eps) + wd * p[j]);
+        g[j] = 0.f;
+    }
+}
 extern "C" __global__ void k_copy(float* dst, const float* src, long n) {
     long n4 = n >> 2;
     float4* d4 = (float4*)dst;
@@ -1767,6 +1818,7 @@ struct Resident {
     by_param: HashMap<(usize, usize), usize>,
     by_grad: HashMap<(usize, usize), usize>,
     scalar: *mut c_void,
+    m_bf16: bool,
 }
 
 unsafe impl Send for Resident {}
@@ -1867,6 +1919,36 @@ impl Ctx {
             &mut scale as *mut f32 as *mut c_void,
         ];
         self.launch_raw("k_adamw", &mut args, grid, 256)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn dev_adamw_bf16(
+        &self, t: &RTensor, lr: f32, wd: f32, b1: f32, b2: f32, eps: f32,
+        bc1: f32, bc2: f32, clip: f32, scale: f32,
+    ) -> Result<()> {
+        let grid = ((((t.len as u64 + 3) / 4) + 255) / 256).min(4096) as u32;
+        let mut p = t.w; let mut g = t.g; let mut m = t.m; let mut v = t.v;
+        let mut n = t.len as i64;
+        let mut lr = lr; let mut wd = wd; let mut b1 = b1; let mut b2 = b2;
+        let mut eps = eps; let mut bc1 = bc1; let mut bc2 = bc2;
+        let mut clip = clip; let mut scale = scale;
+        let mut args: [*mut c_void; 14] = [
+            &mut p as *mut *mut c_void as *mut c_void,
+            &mut g as *mut *mut c_void as *mut c_void,
+            &mut m as *mut *mut c_void as *mut c_void,
+            &mut v as *mut *mut c_void as *mut c_void,
+            &mut n as *mut i64 as *mut c_void,
+            &mut lr as *mut f32 as *mut c_void,
+            &mut wd as *mut f32 as *mut c_void,
+            &mut b1 as *mut f32 as *mut c_void,
+            &mut b2 as *mut f32 as *mut c_void,
+            &mut eps as *mut f32 as *mut c_void,
+            &mut bc1 as *mut f32 as *mut c_void,
+            &mut bc2 as *mut f32 as *mut c_void,
+            &mut clip as *mut f32 as *mut c_void,
+            &mut scale as *mut f32 as *mut c_void,
+        ];
+        self.launch_raw("k_adamw_bf16", &mut args, grid, 256)
     }
 
     unsafe fn gemm_a_dev_b(
@@ -1970,6 +2052,8 @@ pub(crate) fn resident_init(
         );
         return false;
     }
+    let m_bf16 = params.len() >= 100_000_000
+        && std::env::var_os("MFO_ADAM_FP32").is_none();
     let built = with_ctx(|c| -> Result<Resident> {
         let mut tensors = Vec::with_capacity(ranges.len());
         let mut by_param = HashMap::new();
@@ -1989,10 +2073,11 @@ pub(crate) fn resident_init(
                 let mut m: *mut c_void = std::ptr::null_mut();
                 let mut v: *mut c_void = std::ptr::null_mut();
                 let bytes = len * 4;
+                let mv_bytes = len * if m_bf16 { 2 } else { 4 };
                 if (c.rt.malloc)(&mut w, bytes) != HIP_OK
                     || (c.rt.malloc)(&mut g, bytes) != HIP_OK
-                    || (c.rt.malloc)(&mut m, bytes) != HIP_OK
-                    || (c.rt.malloc)(&mut v, bytes) != HIP_OK
+                    || (c.rt.malloc)(&mut m, mv_bytes) != HIP_OK
+                    || (c.rt.malloc)(&mut v, mv_bytes) != HIP_OK
                 {
                     return Err(Error::msg("显存不足以常驻参数/梯度/AdamW"));
                 }
@@ -2006,7 +2091,19 @@ pub(crate) fn resident_init(
                     return Err(Error::msg("上传常驻权重失败"));
                 }
                 c.dev_zero(g, len)?;
-                if (c.rt.memcpy)(
+                if m_bf16 {
+                    let mut mb = vec![0u16; len];
+                    let mut vb = vec![0u16; len];
+                    for i in 0..len {
+                        mb[i] = f32_to_bf16(m_host[off + i]);
+                        vb[i] = f32_to_bf16(v_host[off + i]);
+                    }
+                    if (c.rt.memcpy)(m, mb.as_ptr() as *const c_void, mv_bytes, MEMCPY_H2D) != HIP_OK
+                        || (c.rt.memcpy)(v, vb.as_ptr() as *const c_void, mv_bytes, MEMCPY_H2D) != HIP_OK
+                    {
+                        return Err(Error::msg("上传 Adam bf16 状态失败"));
+                    }
+                } else if (c.rt.memcpy)(
                     m,
                     m_host[off..off + len].as_ptr() as *const c_void,
                     bytes,
@@ -2030,13 +2127,13 @@ pub(crate) fn resident_init(
             if (c.rt.malloc)(&mut scalar, 4) != HIP_OK {
                 return Err(Error::msg("分配 norm 标量失败"));
             }
-            Ok(Resident { tensors, by_param, by_grad, scalar })
+            Ok(Resident { tensors, by_param, by_grad, scalar, m_bf16 })
         }
     });
     match built {
         Some(Ok(r)) => {
             let n = r.tensors.len();
-            let bytes: usize = r.tensors.iter().map(|t| t.len * 16).sum();
+            let bytes: usize = r.tensors.iter().map(|t| t.len * if r.m_bf16 { 12 } else { 16 }).sum();
             *res_global().lock().unwrap() = Some(r);
             eprintln!(
                 "显存常驻: {n} 个张量，params+grads+Adam 共 {:.2} GB",
@@ -2050,6 +2147,20 @@ pub(crate) fn resident_init(
         }
         None => false,
     }
+}
+
+fn f32_to_bf16(x: f32) -> u16 {
+    let mut u = x.to_bits();
+    if (u & 0x7fff_ffff) > 0x7f80_0000 {
+        u |= 0x0040_0000;
+    } else {
+        u = u.wrapping_add(0x0000_7fff + ((u >> 16) & 1));
+    }
+    (u >> 16) as u16
+}
+
+fn bf16_to_f32(b: u16) -> f32 {
+    f32::from_bits((b as u32) << 16)
 }
 
 pub(crate) fn resident_ready() -> bool {
@@ -2122,7 +2233,11 @@ pub(crate) fn resident_step(
     let r = with_ctx(|c| -> Result<()> {
         unsafe {
             for tens in &res.tensors {
-                c.dev_adamw(tens, lr, wd, b1, b2, eps, bc1, bc2, clip, inv)?;
+                if res.m_bf16 {
+                    c.dev_adamw_bf16(tens, lr, wd, b1, b2, eps, bc1, bc2, clip, inv)?;
+                } else {
+                    c.dev_adamw(tens, lr, wd, b1, b2, eps, bc1, bc2, clip, inv)?;
+                }
             }
             c.sync()
         }
@@ -2151,8 +2266,22 @@ pub(crate) fn resident_sync_state(
                 let t = &res.tensors[idx];
                 let off = t.off;
                 let len = t.len;
-                if (c.rt.memcpy)(params[off..off + len].as_mut_ptr() as *mut c_void, t.w, len * 4, MEMCPY_D2H) != HIP_OK
-                    || (c.rt.memcpy)(m_host[off..off + len].as_mut_ptr() as *mut c_void, t.m, len * 4, MEMCPY_D2H) != HIP_OK
+                if (c.rt.memcpy)(params[off..off + len].as_mut_ptr() as *mut c_void, t.w, len * 4, MEMCPY_D2H) != HIP_OK {
+                    return Err(Error::msg("下载常驻权重失败"));
+                }
+                if res.m_bf16 {
+                    let mut mb = vec![0u16; len];
+                    let mut vb = vec![0u16; len];
+                    if (c.rt.memcpy)(mb.as_mut_ptr() as *mut c_void, t.m, len * 2, MEMCPY_D2H) != HIP_OK
+                        || (c.rt.memcpy)(vb.as_mut_ptr() as *mut c_void, t.v, len * 2, MEMCPY_D2H) != HIP_OK
+                    {
+                        return Err(Error::msg("下载常驻 bf16 状态失败"));
+                    }
+                    for i in 0..len {
+                        m_host[off + i] = bf16_to_f32(mb[i]);
+                        v_host[off + i] = bf16_to_f32(vb[i]);
+                    }
+                } else if (c.rt.memcpy)(m_host[off..off + len].as_mut_ptr() as *mut c_void, t.m, len * 4, MEMCPY_D2H) != HIP_OK
                     || (c.rt.memcpy)(v_host[off..off + len].as_mut_ptr() as *mut c_void, t.v, len * 4, MEMCPY_D2H) != HIP_OK
                 {
                     return Err(Error::msg("下载常驻状态失败"));
