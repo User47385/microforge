@@ -283,7 +283,6 @@ extern "C" __global__ void k_adamw(float* p, float* g, float* m, float* v, long 
             float vh = vi / bc2;
             float pi = reinterpret_cast<float*>(&pv)[c];
             reinterpret_cast<float*>(&pv)[c] = pi - lr * (mh / (sqrtf(vh) + eps) + wd * pi);
-            reinterpret_cast<float*>(&gv)[c] = 0.f;
         }
         p4[i] = pv; g4[i] = gv; m4[i] = mv; v4[i] = vv;
     }
@@ -296,7 +295,6 @@ extern "C" __global__ void k_adamw(float* p, float* g, float* m, float* v, long 
         float mh = mi / bc1;
         float vh = vi / bc2;
         p[j] -= lr * (mh / (sqrtf(vh) + eps) + wd * p[j]);
-        g[j] = 0.f;
     }
 }
 
@@ -660,7 +658,6 @@ extern "C" __global__ void k_adamw_bf16(float* p, float* g, unsigned short* m,
             float vh = vi / bc2;
             float pi = reinterpret_cast<float*>(&pv)[c];
             reinterpret_cast<float*>(&pv)[c] = pi - lr * (mh * rsqrtf(vh + eps * eps) + wd * pi);
-            reinterpret_cast<float*>(&gv)[c] = 0.f;
         }
         p4[i] = pv; g4[i] = gv;
     }
@@ -674,7 +671,6 @@ extern "C" __global__ void k_adamw_bf16(float* p, float* g, unsigned short* m,
         float mh = mi / bc1;
         float vh = vi / bc2;
         p[j] -= lr * (mh * rsqrtf(vh + eps * eps) + wd * p[j]);
-        g[j] = 0.f;
     }
 }
 extern "C" __global__ void k_copy(float* dst, const float* src, long n) {
