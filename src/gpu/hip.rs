@@ -3874,3 +3874,16 @@ mod blas_layout_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod bf16_tests {
+    #[test]
+    fn bf16_roundtrip() {
+        for &x in &[0.0f32, 1.0, -1.0, 0.125, 1234.5, -0.0001, 1e30] {
+            let b = super::f32_to_bf16(x);
+            let y = super::bf16_to_f32(b);
+            let rel = if x == 0.0 { y.abs() } else { ((y - x) / x).abs() };
+            assert!(rel < 0.01, "x={x} y={y} rel={rel}");
+        }
+    }
+}

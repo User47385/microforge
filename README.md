@@ -567,3 +567,9 @@ mforge --no-admin gpu-check   # 有 GPU 时
 - 感谢所有在老旧硬件上坚持训练模型的人——本项目为他们而写。
 
 > **We build for the worst hardware, and we ship for every hardware.**
+
+## 显存带宽相关环境变量
+
+- `MFO_ATTN_FP32=1`：attention 反向 p/ds 矩阵改用 fp32（默认 t>=128 时用 fp16，省一半带宽）。
+- `MFO_ADAM_FP32=1`：AdamW m/v 强制 fp32（默认参数量 >=100M 时用 bf16，m/v 带宽减半）。
+- `MFO_GPU_TRACE=1`：打印 hipBLAS/attention kernel 阶段，调试用，正常训练建议关闭。
