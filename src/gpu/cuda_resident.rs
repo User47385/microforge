@@ -2811,14 +2811,14 @@ fn attention_selftest(ctx: &Ctx) -> std::result::Result<String, String> {
                     let mut acc = 0.0f32;
                     for j in 0..=row {
                         let ko = (bi * cap + j) * d + h * hd;
-                        let ds = ref_probs[base + j] * (dp[j] - spdp);
+                        let ds = ref_probs[base + j] * (dp[j] - spdp) * scale;
                         acc += ds * k[ko + x];
                     }
                     rq[qo + x] = acc;
                 }
                 for j in 0..=row {
                     let ko = (bi * cap + j) * d + h * hd;
-                    let ds = ref_probs[base + j] * (dp[j] - spdp);
+                    let ds = ref_probs[base + j] * (dp[j] - spdp) * scale;
                     for x in 0..hd {
                         rk[ko + x] += ds * q[qo + x];
                         rv[ko + x] += ref_probs[base + j] * dctx[qo + x];
@@ -3665,7 +3665,7 @@ impl Ctx {
         if std::env::var_os("MFO_GPU_TRACE").is_some() {
             eprintln!("[hip] attn_bwd_b launch b={b} t={t} cap={cap} d={d} nh={nh} hd={hd}");
         }
-        self.launch_raw("attn_bwd_b", &mut args_b, (b * t * nh) as u32, 256)
+        self.launch_raw("attn_bwd_b_m", &mut args_b, (b * t * nh) as u32, 256)
     }
 
     unsafe fn rope_dev(

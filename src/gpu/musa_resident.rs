@@ -1207,13 +1207,13 @@ impl Ctx {
                         pa: *mut c_void, pb: *mut c_void, pc: *mut c_void, add: bool) -> Option<bool> {
         let blas = self.blas.as_ref()?;
         let (op_a, op_b, lda, ldb, ap, bp) = match kind {
-            // muBLAS: CUBLAS_OP_N = 0, CUBLAS_OP_T = 1 (column-major).
+            // MUSA muBLAS: MUBLAS_OP_N = 111, MUBLAS_OP_T = 112 (HIP-style).
             // C_row[m,n] = A_row[m,k] * B_row[n,k]^T  -> op(A)=T, op(B)=N
-            "gemm_nt" => (1i32, 0i32, k, k, pb, pa),
+            "gemm_nt" => (112i32, 111i32, k, k, pb, pa),
             // C_row[m,n] = A_row[m,k] * B_row[k,n]   -> op(A)=N, op(B)=N
-            "gemm_nn" => (0i32, 0i32, n, k, pb, pa),
+            "gemm_nn" => (111i32, 111i32, n, k, pb, pa),
             // C_row[m,n] = A_row[k,m]^T * B_row[k,n] -> op(A)=N, op(B)=T
-            "gemm_tn" => (0i32, 1i32, n, m, pb, pa),
+            "gemm_tn" => (111i32, 112i32, n, m, pb, pa),
             _ => return Some(false),
         };
         let alpha = 1.0f32;
@@ -2809,14 +2809,14 @@ fn attention_selftest(ctx: &Ctx) -> std::result::Result<String, String> {
                     let mut acc = 0.0f32;
                     for j in 0..=row {
                         let ko = (bi * cap + j) * d + h * hd;
-                        let ds = ref_probs[base + j] * (dp[j] - spdp);
+                        let ds = ref_probs[base + j] * (dp[j] - spdp) * scale;
                         acc += ds * k[ko + x];
                     }
                     rq[qo + x] = acc;
                 }
                 for j in 0..=row {
                     let ko = (bi * cap + j) * d + h * hd;
-                    let ds = ref_probs[base + j] * (dp[j] - spdp);
+                    let ds = ref_probs[base + j] * (dp[j] - spdp) * scale;
                     for x in 0..hd {
                         rk[ko + x] += ds * q[qo + x];
                         rv[ko + x] += ref_probs[base + j] * dctx[qo + x];
@@ -2825,12 +2825,13 @@ fn attention_selftest(ctx: &Ctx) -> std::result::Result<String, String> {
             }
         }
     }
-    let e = maxe
-        .max(dq.iter().zip(&rq).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max))
-        .max(dk.iter().zip(&rk).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max))
-        .max(dv.iter().zip(&rv).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max));
+    let edq = dq.iter().zip(&rq).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    let edk = dk.iter().zip(&rk).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    let edv = dv.iter().zip(&rv).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    eprintln!("[musa] attention selftest errors: fwd={maxe:.3e} dq={edq:.3e} dk={edk:.3e} dv={edv:.3e}");
+    let e = maxe.max(edq).max(edk).max(edv);
     if e > 5e-4 {
-        return Err(format!("HIP attention 误差过大: {e:.3e}"));
+        return Err(format!("HIP attention 误差过大: fwd={maxe:.3e} dq={edq:.3e} dk={edk:.3e} dv={edv:.3e}"));
     }
     Ok(format!("HIP attention 自检: fwd/bwd 误差 {e:.3e}\n"))
 }
@@ -3663,7 +3664,7 @@ impl Ctx {
         if std::env::var_os("MFO_GPU_TRACE").is_some() {
             eprintln!("[hip] attn_bwd_b launch b={b} t={t} cap={cap} d={d} nh={nh} hd={hd}");
         }
-        self.launch_raw("attn_bwd_b", &mut args_b, (b * t * nh) as u32, 256)
+        self.launch_raw("attn_bwd_b_m", &mut args_b, (b * t * nh) as u32, 256)
     }
 
     unsafe fn rope_dev(
