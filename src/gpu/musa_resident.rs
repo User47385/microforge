@@ -103,6 +103,13 @@ type FnBlasSgemm = unsafe extern "C" fn(
     i32,
 ) -> i32;
 
+type FnBlasBatched = unsafe extern "C" fn(
+    *mut c_void, i32, i32, i32, i32, i32,
+    *const f32, *const f32, i32, i64,
+    *const f32, i32, i64,
+    *const f32, *mut f32, i32, i64, i32,
+) -> i32;
+
 type FnBlasGemmEx = unsafe extern "C" fn(
     *mut c_void, i32, i32, i32, i32, i32,
     *const c_void, *const c_void, i32, i32,
@@ -115,6 +122,7 @@ struct Blas {
     handle: *mut c_void,
     sgemm: FnBlasSgemm,
     gemm_ex: Option<FnBlasGemmEx>,
+    batched: Option<FnBlasBatched>,
 }
 unsafe impl Send for Blas {}
 unsafe impl Sync for Blas {}
@@ -194,6 +202,10 @@ fn load_blas() -> Option<Blas> {
             lib.symbol("_Z12mublasGemmExP15_mublasHandle_t17mublasOperation_tS1_iiiPKvS3_14musaDataType_tiS3_S4_iS3_PvS4_i19mublasComputeType_t16mublasGemmAlgo_t")
                 .map(|p| std::mem::transmute::<*mut c_void, FnBlasGemmEx>(p))
         };
+        let batched: Option<FnBlasBatched> = unsafe {
+            lib.symbol("mublasSgemmStridedBatched")
+                .map(|p| std::mem::transmute::<*mut c_void, FnBlasBatched>(p))
+        };
         let set_stream: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32> = unsafe {
             lib.symbol("mublasSetStream")
                 .map(|p| std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>(p))
@@ -225,7 +237,7 @@ fn load_blas() -> Option<Blas> {
             }
         }
         eprintln!("MUSA 大 GEMM: muBLAS 已启用");
-        return Some(Blas { _lib: lib, handle, sgemm, gemm_ex });
+        return Some(Blas { _lib: lib, handle, sgemm, gemm_ex, batched });
     }
     None
 }
@@ -982,6 +994,47 @@ extern "C" __global__ void k_copy(float* dst, const float* src, long n) {
     long tail = n4 << 2;
     long j = tail + blockIdx.x * blockDim.x + threadIdx.x;
     if (j < n) dst[j] = src[j];
+}
+
+extern "C" __global__ void attn_softmax_k(const float* s, float* p, int T, float scale, int pad) {
+    (void)pad;
+    int idx = blockIdx.x;
+    int tid = threadIdx.x;
+    int row = idx % T;
+    int bh = idx / T;
+    long base = ((long)bh * T + row) * T;
+    const float* sr = s + base;
+    float* pr = p + base;
+    __shared__ float red[256];
+    float mx = -1e30f;
+    for (int j = tid; j <= row; j += blockDim.x) mx = fmaxf(mx, sr[j] * scale);
+    mx = bmax(red, mx);
+    float sum = 0.f;
+    for (int j = tid; j <= row; j += blockDim.x) {
+        float e = __expf(sr[j] * scale - mx);
+        pr[j] = e;
+        sum += e;
+    }
+    float inv = 1.f / bsum(red, sum);
+    for (int j = tid; j < T; j += blockDim.x) {
+        pr[j] = (j <= row) ? pr[j] * inv : 0.f;
+    }
+}
+extern "C" __global__ void attn_ds_k(const float* p, const float* dp, float* ds, int T,
+                                     float scale, int pad) {
+    (void)pad;
+    int idx = blockIdx.x;
+    int tid = threadIdx.x;
+    int row = idx % T;
+    int bh = idx / T;
+    long base = ((long)bh * T + row) * T;
+    __shared__ float red[256];
+    float spdp = 0.f;
+    for (int j = tid; j <= row; j += blockDim.x) spdp += p[base + j] * dp[base + j];
+    spdp = bsum(red, spdp);
+    for (int j = tid; j < T; j += blockDim.x) {
+        ds[base + j] = (j <= row) ? p[base + j] * (dp[base + j] - spdp) * scale : 0.f;
+    }
 }
 
 "#;
@@ -3562,6 +3615,7 @@ struct AttnBufs {
     ctx: *mut c_void,
     kv_k: *mut c_void,
     kv_v: *mut c_void,
+    p: *mut c_void,
 }
 unsafe impl Send for AttnBufs {}
 unsafe impl Sync for AttnBufs {}
@@ -3582,6 +3636,7 @@ struct AttnCache {
     probs: *mut c_void,
     dsmat: *mut c_void,
     probs_half: bool,
+    batched: bool,
 }
 unsafe impl Send for AttnCache {}
 unsafe impl Sync for AttnCache {}
@@ -3602,6 +3657,7 @@ impl Ctx {
             _ => true,
         };
         if !need { return Ok(()); }
+        let batched = self.blas.as_ref().and_then(|x| x.batched).is_some();
         let mut v = Vec::with_capacity(layers);
         for _ in 0..layers {
             v.push(AttnBufs {
@@ -3610,9 +3666,10 @@ impl Ctx {
                 ctx: self.alloc_f32(b * t * d)?,
                 kv_k: self.alloc_f32(b * cap * d)?,
                 kv_v: self.alloc_f32(b * cap * d)?,
+                p: if batched { self.alloc_f32(b * nh * t * t)? } else { std::ptr::null_mut() },
             });
         }
-        let probs_half = t >= 128 && std::env::var_os("MFO_ATTN_FP32").is_none();
+        let probs_half = !batched && t >= 128 && std::env::var_os("MFO_ATTN_FP32").is_none();
         let mat_elems = b * nh * t * t;
         let mat_bytes = mat_elems * if probs_half { 2 } else { 4 };
         *g = Some(AttnCache {
@@ -3625,6 +3682,7 @@ impl Ctx {
             probs: self.alloc_bytes(mat_bytes)?,
             dsmat: self.alloc_bytes(mat_bytes)?,
             probs_half,
+            batched,
         });
         Ok(())
     }
@@ -3720,6 +3778,135 @@ impl Ctx {
         self.launch_raw("attn_bwd_b_m", &mut args_b, (b * t * nh) as u32, 128)
     }
 
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn batched_gemm(
+        &self, op_a: i32, op_b: i32, m: usize, n: usize, k: usize,
+        a: *mut c_void, lda: usize, stride_a: usize,
+        b: *mut c_void, ldb: usize, stride_b: usize,
+        c: *mut c_void, ldc: usize, stride_c: usize, batch: usize,
+    ) -> Result<()> {
+        let blas = self.blas.as_ref().ok_or_else(|| Error::msg("MUSA muBLAS 未初始化"))?;
+        let f = blas.batched.ok_or_else(|| Error::msg("MUSA muBLAS 无 batched SGEMM"))?;
+        let alpha = 1.0f32;
+        let beta = 0.0f32;
+        let st = f(
+            blas.handle, op_a, op_b, m as i32, n as i32, k as i32,
+            &alpha, a as *const f32, lda as i32, stride_a as i64,
+            b as *const f32, ldb as i32, stride_b as i64,
+            &beta, c as *mut f32, ldc as i32, stride_c as i64, batch as i32,
+        );
+        if st != 0 {
+            return Err(Error::msg(format!(
+                "muBLAS batched SGEMM 失败 status={st} op=({op_a},{op_b}) m={m} n={n} k={k} lda={lda} ldb={ldb} ldc={ldc} stride=({stride_a},{stride_b},{stride_c}) batch={batch}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Attention forward with strided-batched muBLAS SGEMM:
+    /// scores = Q K^T, softmax -> P (causal), ctx = P V.
+    /// Q/K/V/ctx are [B,T,D] head-interleaved; a head's column-major matrix
+    /// has lda = D and batch stride HD, so no explicit pack/unpack is needed.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn attn_fwd_batched(
+        &self, q: *mut c_void, k: *mut c_void, v: *mut c_void, out: *mut c_void,
+        p: *mut c_void, scores: *mut c_void,
+        b: usize, t: usize, d: usize, nh: usize, hd: usize, scale: f32,
+    ) -> Result<()> {
+        let off = |base: *mut c_void, elems: usize| -> *mut c_void {
+            (base as *mut u8).add(elems * 4) as *mut c_void
+        };
+        for bi in 0..b {
+            let qb = off(q, bi * t * d);
+            let kb = off(k, bi * t * d);
+            let sb = off(scores, bi * nh * t * t);
+            // scores = Q K^T ; call uses A=K (op T), B=Q (op N).
+            self.batched_gemm(112, 111, t, t, hd, kb, d, hd, qb, d, hd, sb, t, t * t, nh)?;
+        }
+        // softmax over rows, causal; writes P for every element.
+        let mut sp = scores;
+        let mut pp = p;
+        let mut ti = t as i32;
+        let mut sc = scale;
+        let mut pad = 0i32;
+        let mut args: [*mut c_void; 5] = [
+            &mut sp as *mut *mut c_void as *mut c_void,
+            &mut pp as *mut *mut c_void as *mut c_void,
+            &mut ti as *mut i32 as *mut c_void,
+            &mut sc as *mut f32 as *mut c_void,
+            &mut pad as *mut i32 as *mut c_void,
+        ];
+        self.launch_raw("attn_softmax_k", &mut args, (b * nh * t) as u32, 128)?;
+        for bi in 0..b {
+            let pb = off(p, bi * nh * t * t);
+            let vb = off(v, bi * t * d);
+            let ob = off(out, bi * t * d);
+            // ctx = P V ; A=V (op N), B=P (op N) in column-major mapping.
+            self.batched_gemm(111, 111, hd, t, t, vb, d, hd, pb, t, t * t, ob, d, hd, nh)?;
+        }
+        Ok(())
+    }
+
+    /// Attention backward with strided-batched muBLAS SGEMM:
+    /// dP = dO V^T, dS = P*(dP - rowsum(P*dP))*scale,
+    /// dV = P^T dO, dQ = dS K, dK = dS^T Q.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn attn_bwd_batched(
+        &self, q: *mut c_void, k: *mut c_void, v: *mut c_void, p: *mut c_void,
+        dctx: *mut c_void, dq: *mut c_void, dk: *mut c_void, dv: *mut c_void,
+        dprob: *mut c_void, ds: *mut c_void,
+        b: usize, t: usize, d: usize, nh: usize, hd: usize, scale: f32,
+    ) -> Result<()> {
+        let off = |base: *mut c_void, elems: usize| -> *mut c_void {
+            (base as *mut u8).add(elems * 4) as *mut c_void
+        };
+        for bi in 0..b {
+            let vb = off(v, bi * t * d);
+            let dob = off(dctx, bi * t * d);
+            let dpb = off(dprob, bi * nh * t * t);
+            // dP = dO V^T ; A=V (op T), B=dO (op N).
+            self.batched_gemm(112, 111, t, t, hd, vb, d, hd, dob, d, hd, dpb, t, t * t, nh)?;
+        }
+        let mut pp = p;
+        let mut dpp = dprob;
+        let mut dsp = ds;
+        let mut ti = t as i32;
+        let mut sc = scale;
+        let mut pad = 0i32;
+        let mut args: [*mut c_void; 6] = [
+            &mut pp as *mut *mut c_void as *mut c_void,
+            &mut dpp as *mut *mut c_void as *mut c_void,
+            &mut dsp as *mut *mut c_void as *mut c_void,
+            &mut ti as *mut i32 as *mut c_void,
+            &mut sc as *mut f32 as *mut c_void,
+            &mut pad as *mut i32 as *mut c_void,
+        ];
+        self.launch_raw("attn_ds_k", &mut args, (b * nh * t) as u32, 128)?;
+        for bi in 0..b {
+            let dob = off(dctx, bi * t * d);
+            let pb = off(p, bi * nh * t * t);
+            let dvb = off(dv, bi * t * d);
+            // dV = P^T dO ; A=dO (op N), B=P (op T).
+            self.batched_gemm(111, 112, hd, t, t, dob, d, hd, pb, t, t * t, dvb, d, hd, nh)?;
+        }
+        for bi in 0..b {
+            let kb = off(k, bi * t * d);
+            let dsb = off(ds, bi * nh * t * t);
+            let dqb = off(dq, bi * t * d);
+            // dQ = dS K ; A=K (op N), B=dS (op N).
+            self.batched_gemm(111, 111, hd, t, t, kb, d, hd, dsb, t, t * t, dqb, d, hd, nh)?;
+        }
+        for bi in 0..b {
+            let qb = off(q, bi * t * d);
+            let dsb = off(ds, bi * nh * t * t);
+            let dkb = off(dk, bi * t * d);
+            // dK = dS^T Q ; A=Q (op N), B=dS (op T).
+            self.batched_gemm(111, 112, hd, t, t, qb, d, hd, dsb, t, t * t, dkb, d, hd, nh)?;
+        }
+        Ok(())
+    }
+
     unsafe fn rope_dev(
         &self, q: *mut c_void, k: *mut c_void, cosv: *mut c_void, sinv: *mut c_void,
         rows: usize, t: usize, nh: usize, half: usize, d: usize, backward: bool,
@@ -3799,7 +3986,14 @@ pub(crate) fn attention_forward_resident(
             c.dev_copy(lay.kv_k, kt, n * d)?;
             c.dev_copy(lay.kv_v, vt, n * d)?;
             let scale = 1.0f32 / (hd as f32).sqrt();
-            c.attn_fwd_dev(lay.q, lay.kv_k, lay.kv_v, lay.ctx, b, t, cap, d, nh, hd, scale)?;
+            if cc.batched {
+                c.attn_fwd_batched(
+                    lay.q, lay.kv_k, lay.kv_v, lay.ctx, lay.p, cc.probs,
+                    b, t, d, nh, hd, scale,
+                )?;
+            } else {
+                c.attn_fwd_dev(lay.q, lay.kv_k, lay.kv_v, lay.ctx, b, t, cap, d, nh, hd, scale)?;
+            }
             c.dev_copy(odb, xd, n * d)?;
             c.gemm_dev3_async("gemm_nt", n, d, d, lay.ctx, od, odb, true)?;
             c.sync()?;
@@ -3864,11 +4058,19 @@ pub(crate) fn attention_backward_resident(
             // d_ctx = d_xmid · Wo^T
             c.gemm_dev3_async("gemm_nn", n, d, d, dd, od, cc.dctx, false)?;
             let scale = 1.0f32 / (hd as f32).sqrt();
-            c.attn_bwd_dev(
-                lay.q, cc.dctx, lay.kv_k, lay.kv_v,
-                cc.dq, cc.dk, cc.dv, cc.probs, cc.dsmat, b, t, cap, d, nh, hd, scale,
-                cc.probs_half,
-            )?;
+            if cc.batched {
+                c.attn_bwd_batched(
+                    lay.q, lay.kv_k, lay.kv_v, lay.p,
+                    cc.dctx, cc.dq, cc.dk, cc.dv, cc.probs, cc.dsmat,
+                    b, t, d, nh, hd, scale,
+                )?;
+            } else {
+                c.attn_bwd_dev(
+                    lay.q, cc.dctx, lay.kv_k, lay.kv_v,
+                    cc.dq, cc.dk, cc.dv, cc.probs, cc.dsmat, b, t, cap, d, nh, hd, scale,
+                    cc.probs_half,
+                )?;
+            }
             c.rope_dev(cc.dq, cc.dk, cob, sib, n, t, nh, hd / 2, d, true)?;
             // dWq/dWk/dWv
             c.gemm_dev3_async("gemm_tn", d, d, n, cc.dq, lay.xn1, gqd, false)?;

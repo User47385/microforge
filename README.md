@@ -603,3 +603,10 @@ timeout 180 ./mforge --no-admin lm-train ... --steps 1
 - `MFO_MUSA_TF32=0` 可回退 FP32 `mublasSgemm`。
 - attention 前/反向 kernel 使用 128-thread block（hd=128 时无空转线程）。
 - MFLM checkpoint v2：master params 仍 f32，Adam m/v 按 bf16 落盘（与 resident 显存状态一致，可无损恢复常驻训练）；旧 v1 仍可加载。`MFO_CKPT_FP32=1` 强制写 v1/f32。
+
+## Batched attention（MUSA，1.7B S4000 冲 800 tok/s）
+
+- attention 前/反向改用 `mublasSgemmStridedBatched`（按 head 交错布局：`lda=D`、batch stride=HD，无需 pack/unpack）+ 轻量 `attn_softmax_k` / `attn_ds_k` kernel；P 按 f32 按层缓存。
+- 去掉 attention 内部 sync，让 batched GEMM/kernel 与后续投影/FFN 在同一 stream 排队。
+- `MFO_NO_CKPT=1`：只测速/不落盘（checkpoint 默认仍保存）。
+- MUSA S4000，1.7B（d2048, 32层, ff5632, batch8×seq256）：10 步 **808 tok/s 平均**（25.35s，含首步 JIT；step6 起累计 805–813），稳态 fwd≈0.67s / bwd≈1.42s / opt≈0.24s；6ND 8.13 TFLOPS（TF32 峰值 50T 的 16.3%，FP32 等效 32.5%）。

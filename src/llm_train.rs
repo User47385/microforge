@@ -277,7 +277,9 @@ pub fn train(opts: &LmTrainOptions) -> Result<()> {
                 tokens_seen as f64 / secs
             );
         }
-        if step % opts.save_every == 0 || i + 1 == opts.steps {
+        if std::env::var_os("MFO_NO_CKPT").is_none()
+            && (step % opts.save_every == 0 || i + 1 == opts.steps)
+        {
             if resident {
                 let (m_host, v_host) = opt.moments_mut();
                 crate::gpu::hip::resident_sync_state(&mut net.params, m_host, v_host);
