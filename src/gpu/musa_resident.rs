@@ -30,7 +30,7 @@ type FnFree = unsafe extern "C" fn(*mut c_void) -> HipError;
 type FnMemcpy = unsafe extern "C" fn(*mut c_void, *const c_void, usize, i32) -> HipError;
 type FnSync = unsafe extern "C" fn() -> HipError;
 type FnProps = unsafe extern "C" fn(*mut c_void, i32) -> HipError;
-type FnErrName = unsafe extern "C" fn(HipError) -> *const c_char;
+type FnErrName = unsafe extern "C" fn(HipError, *mut *const c_char) -> HipError;
 type FnModLoad = unsafe extern "C" fn(*mut Module, *const c_void) -> HipError;
 type FnModFunc = unsafe extern "C" fn(*mut Function, Module, *const c_char) -> HipError;
 type FnLaunch = unsafe extern "C" fn(
@@ -164,6 +164,10 @@ fn blas_candidates() -> Vec<String> {
 }
 
 fn load_blas() -> Option<Blas> {
+    if std::env::var_os("MFO_MUSA_NO_BLAS").is_some() || std::env::var("MFO_MUBLAS").ok().as_deref() == Some("0") {
+        eprintln!("MUSA 大 GEMM: 已按环境变量禁用到 muBLAS，使用手写 kernel");
+        return None;
+    }
     for cand in blas_candidates() {
         let lib = match LibHandle::open(&cand) { Some(l) => l, None => continue };
         let create: FnBlasCreate = unsafe {
@@ -229,7 +233,7 @@ type FnMuLaunch = unsafe extern "C" fn(
     *mut c_void, u32, u32, u32, u32, u32, u32, u32, *mut c_void,
     *mut *mut c_void, *mut *mut c_void,
 ) -> i32;
-type FnMuErrName = unsafe extern "C" fn(i32) -> *const c_char;
+type FnMuErrName = unsafe extern "C" fn(i32, *mut *const c_char) -> i32;
 type FnMuMemInfo = unsafe extern "C" fn(*mut usize, *mut usize) -> i32;
 type FnMuDevName = unsafe extern "C" fn(*mut c_char, i32, i32) -> i32;
 type FnMuDevAttr = unsafe extern "C" fn(*mut i32, i32, i32) -> i32;
@@ -322,7 +326,9 @@ unsafe extern "C" fn w_memcpy(dst: *mut c_void, src: *const c_void, bytes: usize
 }
 unsafe extern "C" fn w_sync() -> i32 { (mu_api().sync)() }
 unsafe extern "C" fn w_props(_prop: *mut c_void, _ord: i32) -> i32 { 1 }
-unsafe extern "C" fn w_err_name(e: i32) -> *const c_char { (mu_api().err_name)(e) }
+unsafe extern "C" fn w_err_name(e: i32, out: *mut *const c_char) -> i32 {
+    (mu_api().err_name)(e, out)
+}
 unsafe extern "C" fn w_mod_load(out: *mut *mut c_void, code: *const c_void) -> i32 {
     let mut m: *mut c_void = std::ptr::null_mut();
     let r = (mu_api().mod_load)(&mut m, code);
@@ -383,16 +389,16 @@ fn load_musa_api(lib: &LibHandle) -> Option<MusaApi> {
         ctx_create: symo!(&["muCtxCreate", "musaCtxCreate"], FnMuCtxCreate),
         ctx_set: opt!(&["muCtxSetCurrent", "musaCtxSetCurrent"], FnMuCtxSet),
         sync: symo!(&["muCtxSynchronize", "musaCtxSynchronize"], FnMuSync),
-        malloc: symo!(&["muMemAlloc", "musaMemAlloc"], FnMuMalloc),
-        free: symo!(&["muMemFree", "musaMemFree"], FnMuFree),
-        memcpy_h: symo!(&["muMemcpyHtoD", "musaMemcpyHtoD"], FnMuMemcpyH),
-        memcpy_d: symo!(&["muMemcpyDtoH", "musaMemcpyDtoH"], FnMuMemcpyD),
-        memcpy_d2d: opt!(&["muMemcpyDtoD", "musaMemcpyDtoD"], FnMuMemcpyD2D),
+        malloc: symo!(&["muMemAlloc", "muMemAlloc_v2", "musaMemAlloc"], FnMuMalloc),
+        free: symo!(&["muMemFree", "muMemFree_v2", "musaMemFree"], FnMuFree),
+        memcpy_h: symo!(&["muMemcpyHtoD", "muMemcpyHtoD_v2", "musaMemcpyHtoD"], FnMuMemcpyH),
+        memcpy_d: symo!(&["muMemcpyDtoH", "muMemcpyDtoH_v2", "musaMemcpyDtoH"], FnMuMemcpyD),
+        memcpy_d2d: opt!(&["muMemcpyDtoD", "muMemcpyDtoD_v2", "musaMemcpyDtoD"], FnMuMemcpyD2D),
         mod_load: symo!(&["muModuleLoadData", "musaModuleLoadData"], FnMuModLoad),
         mod_func: symo!(&["muModuleGetFunction", "musaModuleGetFunction"], FnMuModFunc),
         launch: symo!(&["muLaunchKernel", "musaLaunchKernel"], FnMuLaunch),
         err_name: symo!(&["muGetErrorName", "musaGetErrorName"], FnMuErrName),
-        mem_info: opt!(&["muMemGetInfo", "musaMemGetInfo"], FnMuMemInfo),
+        mem_info: opt!(&["muMemGetInfo", "muMemGetInfo_v2", "musaMemGetInfo"], FnMuMemInfo),
         dev_name: symo!(&["muDeviceGetName", "musaDeviceGetName"], FnMuDevName),
         dev_attr: opt!(&["muDeviceGetAttribute", "musaDeviceGetAttribute"], FnMuDevAttr),
     })
@@ -972,8 +978,9 @@ fn gpu_ordinal() -> usize {
 
 fn err(rt: &Runtime, e: HipError) -> String {
     unsafe {
-        let p = (rt.err_name)(e);
-        if p.is_null() {
+        let mut p: *const c_char = std::ptr::null();
+        let rc = (rt.err_name)(e, &mut p);
+        if rc != 0 || p.is_null() {
             format!("MUSA error {e}")
         } else {
             CStr::from_ptr(p).to_string_lossy().into_owned()
@@ -995,7 +1002,13 @@ impl Ctx {
         };
         let _ = MTRTC_API.set(mtrtc);
         if let Some(l) = LibHandle::open(&rtc_path) { let _ = MTRTC_LIB_KEEP.set(l); }
+        if std::env::var_os("MFO_GPU_TRACE").is_some() {
+            eprintln!("[musa] libmtrtc={rtc_path} include={inc:?}");
+        }
         for cand in musa_lib_candidates() {
+            if std::env::var_os("MFO_GPU_TRACE").is_some() {
+                eprintln!("[musa] trying driver {cand}");
+            }
             let lib = match LibHandle::open(&cand) {
                 Some(l) => l,
                 None => continue,
@@ -1031,9 +1044,15 @@ impl Ctx {
                 destroy: w_rtc_destroy,
             };
             unsafe {
+                if std::env::var_os("MFO_GPU_TRACE").is_some() {
+                    eprintln!("[musa] driver loaded: {cand}; muInit...");
+                }
                 if (rt.init)(0) != HIP_OK {
                     last = "muInit 失败（无 MUSA 驱动）".into();
                     continue;
+                }
+                if std::env::var_os("MFO_GPU_TRACE").is_some() {
+                    eprintln!("[musa] muInit ok; count...");
                 }
                 let mut count: i32 = 0;
                 if (rt.count)(&mut count) != HIP_OK || count <= 0 {
@@ -1044,6 +1063,9 @@ impl Ctx {
                 if ord >= count as usize {
                     last = format!("MUSA 设备序号 {ord} 越界（共 {count}）");
                     continue;
+                }
+                if std::env::var_os("MFO_GPU_TRACE").is_some() {
+                    eprintln!("[musa] devices={count} ord={ord}; ctx create...");
                 }
                 let e = (rt.set_device)(ord as i32);
                 if e != HIP_OK {
@@ -1063,6 +1085,9 @@ impl Ctx {
                 if !arch.starts_with("mp_") {
                     arch = format!("mp_{arch}");
                 }
+                if std::env::var_os("MFO_GPU_TRACE").is_some() {
+                    eprintln!("[musa] device={name} arch={arch}; compiling {SRC_LEN} bytes...", SRC_LEN = SRC.len());
+                }
                 let code = match compile(&rtc, inc.as_deref(), &arch) {
                     Ok(c) => c,
                     Err(e) => {
@@ -1070,11 +1095,17 @@ impl Ctx {
                         continue;
                     }
                 };
+                if std::env::var_os("MFO_GPU_TRACE").is_some() {
+                    eprintln!("[musa] compile ok: {} bytes; module load...", code.len());
+                }
                 let mut module: Module = std::ptr::null_mut();
                 let e = (rt.mod_load)(&mut module, code.as_ptr() as *const c_void);
                 if e != HIP_OK || module.is_null() {
                     last = format!("muModuleLoadData 失败: {}", err(&rt, e));
                     continue;
+                }
+                if std::env::var_os("MFO_GPU_TRACE").is_some() {
+                    eprintln!("[musa] module loaded; blas...");
                 }
                 crate::gpu::gemm::watchdog_start();
                 let wc_limit = {
@@ -1668,6 +1699,7 @@ fn resident_selftest(ctx: &Ctx) -> std::result::Result<String, String> {
 }
 
 fn gpu_check_ctx(ctx: &Ctx) -> std::result::Result<String, String> {
+    eprintln!("[musa] gpu_check: device {} ({})", ctx.name, ctx.arch);
     let mut out = String::new();
     out.push_str(&format!("MUSA 设备: {} (mp_{})\n", ctx.name, ctx.arch));
     let shapes = [
@@ -1733,11 +1765,15 @@ fn gpu_check_ctx(ctx: &Ctx) -> std::result::Result<String, String> {
     if e > 2e-2 * (1.0 + r.iter().fold(0.0f32, |m, v| m.max(v.abs()))) {
         return Err(format!("gemm_tn 误差过大: {e}"));
     }
+    eprintln!("[musa] gpu_check: GEMM ok, resident selftest...");
     let resident_msg = resident_selftest(ctx)?;
+    eprintln!("[musa] gpu_check: resident ok, attention selftest...");
     out.push_str(&resident_msg);
     let attn_msg = attention_selftest(ctx)?;
+    eprintln!("[musa] gpu_check: attention ok, CE selftest...");
     out.push_str(&attn_msg);
     let ce_msg = ce_selftest(ctx)?;
+    eprintln!("[musa] gpu_check: CE ok, weight-cache...");
     out.push_str(&ce_msg);
     // Weight-cache path (used by forward/backward-x in training).
     let (wm, wn, wk) = (512usize, 320usize, 128usize);
