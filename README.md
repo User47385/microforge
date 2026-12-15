@@ -596,3 +596,10 @@ timeout 180 ./mforge --no-admin lm-train ... --steps 1
 
 可覆盖路径：
 `MFO_MUSA_LIB`、`MFO_MUSA_LIB_DIR`、`MFO_MTRTC_LIB`、`MFO_MUBLAS_LIB`、`MFO_MUSA_INCLUDE`、`MFO_MUSA_ARCH`、`MFO_MUSA_WCACHE_MB`。
+
+## MUSA 性能与 checkpoint（S4000）
+
+- 训练 GEMM 默认走 `mublasGemmEx` + `MUBLAS_COMPUTE_32F_FAST_TF32`（TF32 Tensor Core，S4000 峰值 50 TFLOPS；FP32 峰值 25）。
+- `MFO_MUSA_TF32=0` 可回退 FP32 `mublasSgemm`。
+- attention 前/反向 kernel 使用 128-thread block（hd=128 时无空转线程）。
+- MFLM checkpoint v2：master params 仍 f32，Adam m/v 按 bf16 落盘（与 resident 显存状态一致，可无损恢复常驻训练）；旧 v1 仍可加载。`MFO_CKPT_FP32=1` 强制写 v1/f32。

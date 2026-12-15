@@ -15,7 +15,9 @@ use crate::optim::AdamW;
 use crate::transformer::{Transformer, TransformerConfig};
 
 pub const MAGIC: [u8; 4] = *b"MFLM";
-pub const VERSION: u16 = 1;
+/// Current format: params f32, Adam moments bf16 (matches resident storage).
+pub const VERSION: u16 = 2;
+const VERSION_F32: u16 = 1;
 
 #[derive(Clone, Debug)]
 pub struct LlmCheckpoint {
@@ -96,7 +98,8 @@ impl LlmCheckpoint {
         }
         let mut b = Writer::new();
         b.raw(&MAGIC);
-        b.u16(VERSION);
+        let bf16 = std::env::var_os("MFO_CKPT_FP32").is_none();
+        b.u16(if bf16 { VERSION } else { VERSION_F32 });
         b.u16(if self.cfg.tie_embeddings { 1 } else { 0 });
         b.u32(self.cfg.vocab_size as u32);
         b.u32(self.cfg.d_model as u32);
@@ -117,8 +120,13 @@ impl LlmCheckpoint {
         b.str(&self.bpe_path);
         b.str(&self.corpus_path);
         b.f32s(&self.params);
-        b.f32s(&self.adam_m);
-        b.f32s(&self.adam_v);
+        if bf16 {
+            b.bf16s(&self.adam_m);
+            b.bf16s(&self.adam_v);
+        } else {
+            b.f32s(&self.adam_m);
+            b.f32s(&self.adam_v);
+        }
         let body_crc = crc32(&b.buf);
         b.u32(body_crc);
 
@@ -170,7 +178,7 @@ impl LlmCheckpoint {
             return Err(Error::msg("不是 MFLM 检查点"));
         }
         let version = r.u16()?;
-        if version != VERSION {
+        if version != VERSION && version != VERSION_F32 {
             return Err(Error::msg(format!("不支持的 MFLM 版本 {version}")));
         }
         let flags = r.u16()?;
@@ -194,8 +202,11 @@ impl LlmCheckpoint {
         let bpe_path = r.str()?;
         let corpus_path = r.str()?;
         let params = r.f32s()?;
-        let adam_m = r.f32s()?;
-        let adam_v = r.f32s()?;
+        let (adam_m, adam_v) = if version == VERSION_F32 {
+            (r.f32s()?, r.f32s()?)
+        } else {
+            (r.bf16s()?, r.bf16s()?)
+        };
         if !r.at_end() {
             return Err(Error::msg("LM 检查点尾部有多余字节"));
         }
@@ -281,6 +292,18 @@ impl Writer {
             self.f32(x);
         }
     }
+    fn bf16s(&mut self, v: &[f32]) {
+        self.u32(v.len() as u32);
+        for &x in v {
+            let mut u = x.to_bits();
+            if (u & 0x7fff_ffff) > 0x7f80_0000 {
+                u |= 0x0040_0000;
+            } else {
+                u = u.wrapping_add(0x0000_7fff + ((u >> 16) & 1));
+            }
+            self.u16((u >> 16) as u16);
+        }
+    }
 }
 
 struct Reader<'a> {
@@ -329,6 +352,19 @@ impl<'a> Reader<'a> {
         let b = self.take(n)?;
         String::from_utf8(b.to_vec()).map_err(|_| Error::msg("LM 检查点字符串非 UTF-8"))
     }
+    fn bf16s(&mut self) -> Result<Vec<f32>> {
+        let n = self.u32()? as usize;
+        if n > (self.buf.len() - self.pos) / 2 {
+            return Err(Error::msg("LM 检查点 bf16 数组长度非法"));
+        }
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            let b = self.u16()?;
+            out.push(f32::from_bits((b as u32) << 16));
+        }
+        Ok(out)
+    }
+
     fn f32s(&mut self) -> Result<Vec<f32>> {
         let n = self.u32()? as usize;
         if n > (self.buf.len() - self.pos) / 4 {
@@ -407,7 +443,16 @@ mod tests {
         assert_eq!(net2.params, net.params);
         let opt2 = got.to_adam().unwrap();
         assert_eq!(opt2.t, 1);
-        assert_eq!(opt2.state().0, opt.state().0);
+        // m/v are stored as bf16 in format v2 (same as the resident GPU state);
+        // compare with bf16-appropriate tolerance rather than exact f32.
+        for (a, b) in opt2.state().0.iter().zip(opt.state().0.iter()) {
+            let tol = 2e-2 * a.abs().max(b.abs()).max(1e-6);
+            assert!((a - b).abs() <= tol, "adam_m {a} vs {b}");
+        }
+        for (a, b) in opt2.state().1.iter().zip(opt.state().1.iter()) {
+            let tol = 2e-2 * a.abs().max(b.abs()).max(1e-6);
+            assert!((a - b).abs() <= tol, "adam_v {a} vs {b}");
+        }
         std::fs::remove_file(path).ok();
     }
 }

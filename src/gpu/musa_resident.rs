@@ -103,10 +103,18 @@ type FnBlasSgemm = unsafe extern "C" fn(
     i32,
 ) -> i32;
 
+type FnBlasGemmEx = unsafe extern "C" fn(
+    *mut c_void, i32, i32, i32, i32, i32,
+    *const c_void, *const c_void, i32, i32,
+    *const c_void, i32, i32,
+    *const c_void, *mut c_void, i32, i32, i32, i32,
+) -> i32;
+
 struct Blas {
     _lib: LibHandle,
     handle: *mut c_void,
     sgemm: FnBlasSgemm,
+    gemm_ex: Option<FnBlasGemmEx>,
 }
 unsafe impl Send for Blas {}
 unsafe impl Sync for Blas {}
@@ -180,17 +188,44 @@ fn load_blas() -> Option<Blas> {
                 Some(p) => p, None => continue,
             })
         };
+        // SDK 5.2 exports mublasGemmEx as a C++ symbol; bind its exact mangled
+        // name. If it is absent, training falls back to mublasSgemm.
+        let gemm_ex: Option<FnBlasGemmEx> = unsafe {
+            lib.symbol("_Z12mublasGemmExP15_mublasHandle_t17mublasOperation_tS1_iiiPKvS3_14musaDataType_tiS3_S4_iS3_PvS4_i19mublasComputeType_t16mublasGemmAlgo_t")
+                .map(|p| std::mem::transmute::<*mut c_void, FnBlasGemmEx>(p))
+        };
         let set_stream: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32> = unsafe {
             lib.symbol("mublasSetStream")
                 .map(|p| std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>(p))
+        };
+        let set_math: Option<unsafe extern "C" fn(*mut c_void, i32) -> i32> = unsafe {
+            lib.symbol("mublasSetMathMode")
+                .map(|p| std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, i32) -> i32>(p))
+        };
+        let set_ptr: Option<unsafe extern "C" fn(*mut c_void, i32) -> i32> = unsafe {
+            lib.symbol("mublasSetPointerMode")
+                .map(|p| std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, i32) -> i32>(p))
         };
         let mut handle: *mut c_void = std::ptr::null_mut();
         unsafe {
             if create(&mut handle) != 0 || handle.is_null() { continue; }
             if let Some(set) = set_stream { let _ = set(handle, std::ptr::null_mut()); }
+            if let Some(set) = set_ptr { let _ = set(handle, 0); }
+            if std::env::var("MFO_MUSA_TF32").ok().as_deref() != Some("0") {
+                if let Some(set) = set_math {
+                    let rc = set(handle, 3); // MUBLAS_TF32_TENSOR_OP_MATH
+                    if rc == 0 {
+                        eprintln!("MUSA 大 GEMM: muBLAS TF32 tensor math 已启用");
+                    } else {
+                        eprintln!("MUSA 大 GEMM: muBLAS TF32 math 设置失败 status={rc}，保持默认 FP32");
+                    }
+                } else {
+                    eprintln!("MUSA 大 GEMM: 未找到 mublasSetMathMode，保持默认 FP32");
+                }
+            }
         }
         eprintln!("MUSA 大 GEMM: muBLAS 已启用");
-        return Some(Blas { _lib: lib, handle, sgemm });
+        return Some(Blas { _lib: lib, handle, sgemm, gemm_ex });
     }
     None
 }
@@ -1219,6 +1254,24 @@ impl Ctx {
         let alpha = 1.0f32;
         let beta = if add { 1.0f32 } else { 0.0f32 };
         let t0 = std::time::Instant::now();
+        if let Some(ex) = blas.gemm_ex {
+            if std::env::var("MFO_MUSA_TF32").ok().as_deref() != Some("0") {
+                let st = ex(
+                    blas.handle, op_a, op_b, n as i32, m as i32, k as i32,
+                    &alpha as *const f32 as *const c_void,
+                    ap as *const c_void, 0, lda as i32,
+                    bp as *const c_void, 0, ldb as i32,
+                    &beta as *const f32 as *const c_void,
+                    pc, 0, n as i32,
+                    77, 0, // MUBLAS_COMPUTE_32F_FAST_TF32
+                );
+                if std::env::var_os("MFO_GPU_TRACE").is_some() {
+                    eprintln!("[musa] gemm_ex(TF32) {kind} m={m} n={n} k={k} add={add} status={st} {:?}", t0.elapsed());
+                }
+                if st == 0 { return Some(true); }
+                eprintln!("[musa] gemm_ex(TF32) {kind} m={m} n={n} k={k} 失败 status={st}，回退 mublasSgemm");
+            }
+        }
         let st = (blas.sgemm)(
             blas.handle,
             op_a,
@@ -2554,7 +2607,7 @@ impl Ctx {
             &mut pad as *mut i32 as *mut c_void,
         ];
         let grid = (b * t * nh) as u32;
-        if let Err(e) = self.launch_raw("attn_fwd", &mut args, grid, 256) {
+        if let Err(e) = self.launch_raw("attn_fwd", &mut args, grid, 128) {
             cleanup(self);
             return Err(e);
         }
@@ -3599,7 +3652,7 @@ impl Ctx {
             &mut sc as *mut f32 as *mut c_void,
             &mut pad as *mut i32 as *mut c_void,
         ];
-        self.launch_raw("attn_fwd", &mut args, (b * t * nh) as u32, 256)
+        self.launch_raw("attn_fwd", &mut args, (b * t * nh) as u32, 128)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3640,7 +3693,7 @@ impl Ctx {
         if std::env::var_os("MFO_GPU_TRACE").is_some() {
             eprintln!("[hip] attn_bwd_a launch b={b} t={t} cap={cap} d={d} nh={nh} hd={hd}");
         }
-        self.launch_raw("attn_bwd_a_m", &mut args_a, (b * t * nh) as u32, 256)?;
+        self.launch_raw("attn_bwd_a_m", &mut args_a, (b * t * nh) as u32, 128)?;
         let mut dkp = dk; let mut dvp = dv;
         let mut args_b: [*mut c_void; 17] = [
             &mut qp as *mut *mut c_void as *mut c_void,
@@ -3664,7 +3717,7 @@ impl Ctx {
         if std::env::var_os("MFO_GPU_TRACE").is_some() {
             eprintln!("[hip] attn_bwd_b launch b={b} t={t} cap={cap} d={d} nh={nh} hd={hd}");
         }
-        self.launch_raw("attn_bwd_b_m", &mut args_b, (b * t * nh) as u32, 256)
+        self.launch_raw("attn_bwd_b_m", &mut args_b, (b * t * nh) as u32, 128)
     }
 
     unsafe fn rope_dev(
