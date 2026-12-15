@@ -1002,13 +1002,9 @@ impl Ctx {
         };
         let _ = MTRTC_API.set(mtrtc);
         if let Some(l) = LibHandle::open(&rtc_path) { let _ = MTRTC_LIB_KEEP.set(l); }
-        if std::env::var_os("MFO_GPU_TRACE").is_some() {
-            eprintln!("[musa] libmtrtc={rtc_path} include={inc:?}");
-        }
+        eprintln!("[musa] libmtrtc={rtc_path} include={inc:?}");
         for cand in musa_lib_candidates() {
-            if std::env::var_os("MFO_GPU_TRACE").is_some() {
-                eprintln!("[musa] trying driver {cand}");
-            }
+            eprintln!("[musa] trying driver {cand}");
             let lib = match LibHandle::open(&cand) {
                 Some(l) => l,
                 None => continue,
@@ -1044,16 +1040,12 @@ impl Ctx {
                 destroy: w_rtc_destroy,
             };
             unsafe {
-                if std::env::var_os("MFO_GPU_TRACE").is_some() {
-                    eprintln!("[musa] driver loaded: {cand}; muInit...");
-                }
+                eprintln!("[musa] driver loaded: {cand}; muInit...");
                 if (rt.init)(0) != HIP_OK {
                     last = "muInit 失败（无 MUSA 驱动）".into();
                     continue;
                 }
-                if std::env::var_os("MFO_GPU_TRACE").is_some() {
-                    eprintln!("[musa] muInit ok; count...");
-                }
+                eprintln!("[musa] muInit ok; count...");
                 let mut count: i32 = 0;
                 if (rt.count)(&mut count) != HIP_OK || count <= 0 {
                     last = "没有 MUSA 设备".into();
@@ -1064,9 +1056,7 @@ impl Ctx {
                     last = format!("MUSA 设备序号 {ord} 越界（共 {count}）");
                     continue;
                 }
-                if std::env::var_os("MFO_GPU_TRACE").is_some() {
-                    eprintln!("[musa] devices={count} ord={ord}; ctx create...");
-                }
+                eprintln!("[musa] devices={count} ord={ord}; ctx create...");
                 let e = (rt.set_device)(ord as i32);
                 if e != HIP_OK {
                     last = format!("创建 MUSA 上下文失败: {}", err(&rt, e));
@@ -1085,9 +1075,7 @@ impl Ctx {
                 if !arch.starts_with("mp_") {
                     arch = format!("mp_{arch}");
                 }
-                if std::env::var_os("MFO_GPU_TRACE").is_some() {
-                    eprintln!("[musa] device={name} arch={arch}; compiling {SRC_LEN} bytes...", SRC_LEN = SRC.len());
-                }
+                eprintln!("[musa] device={name} arch={arch}; compiling {} bytes...", SRC.len());
                 let code = match compile(&rtc, inc.as_deref(), &arch) {
                     Ok(c) => c,
                     Err(e) => {
@@ -1095,18 +1083,14 @@ impl Ctx {
                         continue;
                     }
                 };
-                if std::env::var_os("MFO_GPU_TRACE").is_some() {
-                    eprintln!("[musa] compile ok: {} bytes; module load...", code.len());
-                }
+                eprintln!("[musa] compile ok: {} bytes; module load...", code.len());
                 let mut module: Module = std::ptr::null_mut();
                 let e = (rt.mod_load)(&mut module, code.as_ptr() as *const c_void);
                 if e != HIP_OK || module.is_null() {
                     last = format!("muModuleLoadData 失败: {}", err(&rt, e));
                     continue;
                 }
-                if std::env::var_os("MFO_GPU_TRACE").is_some() {
-                    eprintln!("[musa] module loaded; blas...");
-                }
+                eprintln!("[musa] module loaded; blas...");
                 crate::gpu::gemm::watchdog_start();
                 let wc_limit = {
                     let env_mb = std::env::var("MFO_MUSA_WCACHE_MB")
@@ -1639,6 +1623,7 @@ fn max_diff(a: &[f32], b: &[f32]) -> f32 {
 
 /// Standalone self-check used by `mforge hip-check`.
 pub(crate) fn gpu_check() -> std::result::Result<String, String> {
+    eprintln!("[musa] gpu_check: opening context...");
     let ctx = Ctx::open()?;
     gpu_check_ctx(&ctx)
 }
