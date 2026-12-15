@@ -386,19 +386,19 @@ fn load_musa_api(lib: &LibHandle) -> Option<MusaApi> {
         init: symo!(&["muInit", "musaInit"], FnMuInit),
         count: symo!(&["muDeviceGetCount", "musaDeviceGetCount"], FnMuCount),
         get: symo!(&["muDeviceGet", "musaDeviceGet"], FnMuGet),
-        ctx_create: symo!(&["muCtxCreate", "musaCtxCreate"], FnMuCtxCreate),
+        ctx_create: symo!(&["muCtxCreate_v2", "muCtxCreate", "musaCtxCreate"], FnMuCtxCreate),
         ctx_set: opt!(&["muCtxSetCurrent", "musaCtxSetCurrent"], FnMuCtxSet),
         sync: symo!(&["muCtxSynchronize", "musaCtxSynchronize"], FnMuSync),
-        malloc: symo!(&["muMemAlloc", "muMemAlloc_v2", "musaMemAlloc"], FnMuMalloc),
-        free: symo!(&["muMemFree", "muMemFree_v2", "musaMemFree"], FnMuFree),
-        memcpy_h: symo!(&["muMemcpyHtoD", "muMemcpyHtoD_v2", "musaMemcpyHtoD"], FnMuMemcpyH),
-        memcpy_d: symo!(&["muMemcpyDtoH", "muMemcpyDtoH_v2", "musaMemcpyDtoH"], FnMuMemcpyD),
-        memcpy_d2d: opt!(&["muMemcpyDtoD", "muMemcpyDtoD_v2", "musaMemcpyDtoD"], FnMuMemcpyD2D),
+        malloc: symo!(&["muMemAlloc_v2", "muMemAlloc", "musaMemAlloc"], FnMuMalloc),
+        free: symo!(&["muMemFree_v2", "muMemFree", "musaMemFree"], FnMuFree),
+        memcpy_h: symo!(&["muMemcpyHtoD_v2", "muMemcpyHtoD", "musaMemcpyHtoD"], FnMuMemcpyH),
+        memcpy_d: symo!(&["muMemcpyDtoH_v2", "muMemcpyDtoH", "musaMemcpyDtoH"], FnMuMemcpyD),
+        memcpy_d2d: opt!(&["muMemcpyDtoD_v2", "muMemcpyDtoD", "musaMemcpyDtoD"], FnMuMemcpyD2D),
         mod_load: symo!(&["muModuleLoadData", "musaModuleLoadData"], FnMuModLoad),
         mod_func: symo!(&["muModuleGetFunction", "musaModuleGetFunction"], FnMuModFunc),
         launch: symo!(&["muLaunchKernel", "musaLaunchKernel"], FnMuLaunch),
         err_name: symo!(&["muGetErrorName", "musaGetErrorName"], FnMuErrName),
-        mem_info: opt!(&["muMemGetInfo", "muMemGetInfo_v2", "musaMemGetInfo"], FnMuMemInfo),
+        mem_info: opt!(&["muMemGetInfo_v2", "muMemGetInfo", "musaMemGetInfo"], FnMuMemInfo),
         dev_name: symo!(&["muDeviceGetName", "musaDeviceGetName"], FnMuDevName),
         dev_attr: opt!(&["muDeviceGetAttribute", "musaDeviceGetAttribute"], FnMuDevAttr),
     })
@@ -1436,8 +1436,9 @@ impl Ctx {
             let bytes_a = a.len() * 4;
             let bytes_b = b.len() * 4;
             let bytes_c = c.len() * 4;
-            if (self.rt.malloc)(&mut pa, bytes_a.max(4)) != HIP_OK {
-                return Err(Error::msg("hipMalloc A 失败"));
+            let e = (self.rt.malloc)(&mut pa, bytes_a.max(4));
+            if e != HIP_OK {
+                return Err(Error::msg(format!("MUSA 分配 A 失败: {}", err(&self.rt, e))));
             }
             let cached_b = if weight_b {
                 match self.cached_weight(b) {
@@ -1472,20 +1473,20 @@ impl Ctx {
                 }
                 let _ = (rt.free)(pc_base);
             };
-            if (self.rt.memcpy)(pa, a.as_ptr() as *const c_void, bytes_a, MEMCPY_H2D) != HIP_OK
-                || (!cached_b
-                    && (self.rt.memcpy)(pb, b.as_ptr() as *const c_void, bytes_b, MEMCPY_H2D)
-                        != HIP_OK)
-                || (add
-                    && (self.rt.memcpy)(pc, c.as_ptr() as *const c_void, bytes_c, MEMCPY_H2D)
-                        != HIP_OK)
-            {
+            let mut mc = (self.rt.memcpy)(pa, a.as_ptr() as *const c_void, bytes_a, MEMCPY_H2D);
+            if mc == HIP_OK && !cached_b {
+                mc = (self.rt.memcpy)(pb, b.as_ptr() as *const c_void, bytes_b, MEMCPY_H2D);
+            }
+            if mc == HIP_OK && add {
+                mc = (self.rt.memcpy)(pc, c.as_ptr() as *const c_void, bytes_c, MEMCPY_H2D);
+            }
+            if mc != HIP_OK {
                 let _ = (self.rt.free)(pa);
                 if !cached_b {
                     let _ = (self.rt.free)(pb);
                 }
                 let _ = (self.rt.free)(pc);
-                return Err(Error::msg("hipMemcpy H2D 失败"));
+                return Err(Error::msg(format!("MUSA H2D 拷贝失败: {}", err(&self.rt, mc))));
             }
             let mut p_m = m as i32;
             let mut p_n = n as i32;
