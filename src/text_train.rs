@@ -21,6 +21,8 @@ pub struct TextTrainOptions {
     pub retrain_bpe: bool,
     /// Bytes of corpus sampled for BPE training (bounded memory).
     pub bpe_bytes: usize,
+    /// `--IAcceptNoAutoSave`: disable Ctrl+C checkpointing.
+    pub accept_no_autosave: bool,
 }
 
 impl TextTrainOptions {
@@ -187,7 +189,7 @@ pub fn run(opts: &TextTrainOptions) -> Result<()> {
         rope_theta: 10_000.0,
         tie_embeddings: false,
         resume: false,
-        accept_no_autosave: false,
+        accept_no_autosave: opts.accept_no_autosave,
     };
     llm_train::train(&lm)
 }

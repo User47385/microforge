@@ -595,6 +595,7 @@ fn cmd_train_txt(args: &[String]) -> Result<()> {
         seed: a.u64_or("seed", 42)?,
         retrain_bpe: a.flag("retrain-bpe"),
         bpe_bytes: a.usize_or("bpe-bytes", 16_000_000)?,
+        accept_no_autosave: a.flag("IAcceptNoAutoSave"),
     };
     crate::text_train::run(&opts)
 }
@@ -654,6 +655,7 @@ Transformer LM（P1，CPU 参考实现）:
 纯文本快速训练（txt 自动转 bin，一句话/一段话即可）:
   train-txt --txt corpus.txt --params 1M --context 512 [--ckpt runs/model.mflm]
             [--steps 500] [--lr 3e-4] [--batch 8] [--workers 自动=核心数] [--bpe-bytes 16000000] [--retrain-bpe]
+            [--IAcceptNoAutoSave]   # Ctrl+C 自动保存进度；此开关关闭自动保存
 
 训练 / 推理:
   train     --data data.bin --ckpt runs/xor.ckpt [--hidden 16,16] [--epochs 300]

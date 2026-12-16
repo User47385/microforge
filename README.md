@@ -613,7 +613,7 @@ timeout 180 ./mforge --no-admin lm-train ... --steps 1
 
 ## Ctrl+C 自动保存训练进度
 
-- `lm-train`（以及复用它的 `train-txt`）默认安装 SIGINT/SIGTERM 处理器：当前 step 完成后保存检查点并退出，不会丢失上一步进度。第二个信号/长时间保存时仍会继续完成保存。
+- `lm-train` 和 `train-txt` 默认安装 SIGINT/SIGTERM 处理器：当前 step 完成后保存检查点并退出，不会丢失上一步进度。第二个信号/长时间保存时仍会继续完成保存。
 - `--IAcceptNoAutoSave`：不安装处理器，Ctrl+C 保持默认的立即退出行为（不保存）。
 - 终端里 Ctrl+C 会发给整个前台进程组；`MFO_NO_CKPT=1` 时即使收到信号也不写盘。
 
