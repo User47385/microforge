@@ -187,6 +187,7 @@ pub fn run(opts: &TextTrainOptions) -> Result<()> {
         rope_theta: 10_000.0,
         tie_embeddings: false,
         resume: false,
+        accept_no_autosave: false,
     };
     llm_train::train(&lm)
 }

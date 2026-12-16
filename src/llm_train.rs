@@ -42,6 +42,8 @@ pub struct LmTrainOptions {
     /// Tie the output projection to the token embedding (saves V*D params).
     pub tie_embeddings: bool,
     pub resume: bool,
+    /// `--IAcceptNoAutoSave`: do not install the Ctrl+C auto-save handler.
+    pub accept_no_autosave: bool,
 }
 
 impl LmTrainOptions {
@@ -199,9 +201,15 @@ pub fn train(opts: &LmTrainOptions) -> Result<()> {
         opts.steps, opts.lr, opts.weight_decay, opts.grad_clip, opts.warmup
     );
 
+    let auto_save_on_interrupt = !opts.accept_no_autosave;
+    if auto_save_on_interrupt {
+        crate::interrupt::install();
+        eprintln!("Ctrl+C 将保存当前进度后退出（--IAcceptNoAutoSave 可关闭）");
+    }
     let t0 = Instant::now();
     let mut tokens_seen = 0u64;
     let mut best = best_loss;
+    let mut interrupted = false;
     for i in 0..opts.steps {
         let step = start_step + i + 1;
         let batch = loader.next_batch()?;
@@ -277,9 +285,12 @@ pub fn train(opts: &LmTrainOptions) -> Result<()> {
                 tokens_seen as f64 / secs
             );
         }
+        let mut sig = auto_save_on_interrupt && crate::interrupt::requested();
+        let mut saved_this_step = false;
         if std::env::var_os("MFO_NO_CKPT").is_none()
-            && (step % opts.save_every == 0 || i + 1 == opts.steps)
+            && (sig || step % opts.save_every == 0 || i + 1 == opts.steps)
         {
+            saved_this_step = true;
             if resident {
                 let (m_host, v_host) = opt.moments_mut();
                 crate::gpu::hip::resident_sync_state(&mut net.params, m_host, v_host);
@@ -306,13 +317,39 @@ pub fn train(opts: &LmTrainOptions) -> Result<()> {
                 avg_loss
             );
         }
+        // A signal that arrived while the checkpoint was being written is
+        // already covered by that checkpoint; do not run another step.
+        if saved_this_step && auto_save_on_interrupt && crate::interrupt::requested() {
+            sig = true;
+        }
+        if sig {
+            interrupted = true;
+            if std::env::var_os("MFO_NO_CKPT").is_some() {
+                eprintln!("收到 Ctrl+C，但 MFO_NO_CKPT=1，未保存检查点");
+            } else {
+                println!(
+                    "收到 Ctrl+C：已保存进度 step {}（{}），退出",
+                    step,
+                    opts.ckpt.display()
+                );
+            }
+            break;
+        }
     }
-    println!(
-        "训练完成: step {}, best loss {:.6}, elapsed {:.2?}",
-        start_step + opts.steps,
-        best,
-        t0.elapsed()
-    );
+    if interrupted {
+        println!(
+            "训练中断: 已保存进度，best loss {:.6}, elapsed {:.2?}",
+            best,
+            t0.elapsed()
+        );
+    } else {
+        println!(
+            "训练完成: step {}, best loss {:.6}, elapsed {:.2?}",
+            start_step + opts.steps,
+            best,
+            t0.elapsed()
+        );
+    }
     Ok(())
 }
 

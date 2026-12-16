@@ -17,7 +17,7 @@ pub struct GgufOptions {
     pub ckpt: PathBuf,
     pub bpe: PathBuf,
     pub out: PathBuf,
-    pub half: bool,
+    pub quant: crate::gguf_quant::QuantType,
     pub name: Option<String>,
 }
 
@@ -46,9 +46,6 @@ impl W {
     }
     fn u8(&mut self, v: u8) {
         self.buf.push(v);
-    }
-    fn u16(&mut self, v: u16) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
     }
     fn u32(&mut self, v: u32) {
         self.buf.extend_from_slice(&v.to_le_bytes());
@@ -105,7 +102,7 @@ fn write_meta(w: &mut W, m: &Meta) {
     }
 }
 
-fn f32_to_half(f: f32) -> u16 {
+pub(crate) fn f32_to_half(f: f32) -> u16 {
     let bits = f.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xFF) as i32;
@@ -222,7 +219,8 @@ pub fn convert(opts: &GgufOptions) -> Result<()> {
     let mut push = |k: &str, v: Meta| meta.push((k.to_string(), v));
     push("general.architecture", Meta::Str("llama".into()));
     push("general.name", Meta::Str(name));
-    push("general.file_type", Meta::U32(if opts.half { 1 } else { 0 }));
+    push("general.file_type", Meta::U32(opts.quant.file_type()));
+    push("general.quantization_version", Meta::U32(2));
     push("llama.context_length", Meta::U32(cfg.max_seq as u32));
     push("llama.embedding_length", Meta::U32(cfg.d_model as u32));
     push("llama.block_count", Meta::U32(cfg.n_layers as u32));
@@ -244,16 +242,36 @@ pub fn convert(opts: &GgufOptions) -> Result<()> {
     push("tokenizer.ggml.add_bos_token", Meta::Bool(false));
     push("tokenizer.ggml.add_eos_token", Meta::Bool(false));
 
-    let elem = if opts.half { 2usize } else { 4usize };
     let sizes: Vec<usize> = specs
         .iter()
         .map(|s| s.dims.iter().product::<usize>())
         .collect();
+    // Pick a tensor type per tensor.  Presets may mix K types; a tensor whose
+    // row width is not block-aligned falls back to F32.
+    let mut types: Vec<crate::gguf_quant::GgmlType> = Vec::with_capacity(specs.len());
+    let mut nbytes: Vec<usize> = Vec::with_capacity(specs.len());
+    for (spec, &n) in specs.iter().zip(&sizes) {
+        let mut ty = opts.quant.tensor_type(&spec.name, spec.dims.len());
+        if spec.dims[0] % ty.block_size() != 0 {
+            eprintln!(
+                "警告: 张量 {} 行宽 {} 不能被 {} 的 block {} 整除，改用 F32",
+                spec.name,
+                spec.dims[0],
+                ty.name(),
+                ty.block_size()
+            );
+            ty = crate::gguf_quant::GgmlType::F32;
+        }
+        let bytes = crate::gguf_quant::byte_size(n, ty)
+            .map_err(|e| crate::error::Error::msg(format!("张量 {}: {e}", spec.name)))?;
+        types.push(ty);
+        nbytes.push(bytes);
+    }
     let mut offsets: Vec<usize> = Vec::with_capacity(specs.len());
     let mut off = 0usize;
-    for &n in &sizes {
+    for &bytes in &nbytes {
         offsets.push(off);
-        off = align_up(off + n * elem);
+        off = align_up(off + bytes);
     }
 
     let mut w = W::new();
@@ -265,28 +283,40 @@ pub fn convert(opts: &GgufOptions) -> Result<()> {
         w.string(k);
         write_meta(&mut w, v);
     }
-    for (spec, off) in specs.iter().zip(&offsets) {
+    for (i, (spec, off)) in specs.iter().zip(&offsets).enumerate() {
         w.string(&spec.name);
         w.u32(spec.dims.len() as u32);
         for d in &spec.dims {
             w.u64(*d as u64);
         }
-        w.u32(if opts.half { 1 } else { 0 });
+        w.u32(types[i].id());
         w.u64(*off as u64);
     }
     while w.buf.len() % ALIGN != 0 {
         w.u8(0);
     }
-    for spec in &specs {
+    for (i, (spec, ty)) in specs.iter().zip(&types).enumerate() {
         let n: usize = spec.dims.iter().product();
-        for i in 0..n {
-            let v = ck.params[spec.offset + i];
-            if opts.half {
-                w.u16(f32_to_half(v));
-            } else {
-                w.f32(v);
+        let data = &ck.params[spec.offset..spec.offset + n];
+        let bytes = if *ty == crate::gguf_quant::GgmlType::F32 {
+            let mut v = Vec::with_capacity(n * 4);
+            for &x in data {
+                v.extend_from_slice(&x.to_le_bytes());
             }
+            v
+        } else {
+            crate::gguf_quant::quantize(data, spec.dims[0], *ty)
+                .map_err(|e| crate::error::Error::msg(format!("张量 {}: {e}", spec.name)))?
+        };
+        if bytes.len() != nbytes[i] {
+            return Err(Error::msg(format!(
+                "张量 {} 量化字节数 {} != 预期 {}",
+                spec.name,
+                bytes.len(),
+                nbytes[i]
+            )));
         }
+        w.raw(&bytes);
         while w.buf.len() % ALIGN != 0 {
             w.u8(0);
         }
@@ -302,9 +332,9 @@ pub fn convert(opts: &GgufOptions) -> Result<()> {
     f.write_all(&w.buf)?;
     f.sync_all()?;
     println!(
-        "已导出 GGUF: {}（dtype {}, 张量 {} 个, 词表 {}）",
+        "已导出 GGUF: {}（量化 {}, 张量 {} 个, 词表 {}）",
         opts.out.display(),
-        if opts.half { "f16" } else { "f32" },
+        opts.quant.name(),
         specs.len(),
         cfg.vocab_size
     );

@@ -610,3 +610,22 @@ timeout 180 ./mforge --no-admin lm-train ... --steps 1
 - 去掉 attention 内部 sync，让 batched GEMM/kernel 与后续投影/FFN 在同一 stream 排队。
 - `MFO_NO_CKPT=1`：只测速/不落盘（checkpoint 默认仍保存）。
 - MUSA S4000，1.7B（d2048, 32层, ff5632, batch8×seq256）：10 步 **808 tok/s 平均**（25.35s，含首步 JIT；step6 起累计 805–813），稳态 fwd≈0.67s / bwd≈1.42s / opt≈0.24s；6ND 8.13 TFLOPS（TF32 峰值 50T 的 16.3%，FP32 等效 32.5%）。
+
+## Ctrl+C 自动保存训练进度
+
+- `lm-train`（以及复用它的 `train-txt`）默认安装 SIGINT/SIGTERM 处理器：当前 step 完成后保存检查点并退出，不会丢失上一步进度。第二个信号/长时间保存时仍会继续完成保存。
+- `--IAcceptNoAutoSave`：不安装处理器，Ctrl+C 保持默认的立即退出行为（不保存）。
+- 终端里 Ctrl+C 会发给整个前台进程组；`MFO_NO_CKPT=1` 时即使收到信号也不写盘。
+
+## GGUF 导出量化格式
+
+`gguf --quant <格式>`（默认 F32；`--half/--f16`、`--bf16` 保留兼容）：
+
+`F32 F16 BF16 Q4_0 Q4_1 Q5_0 Q5_1 Q8_0 Q2_K Q3_K_S Q3_K_M Q3_K_L Q4_K_S Q4_K_M Q5_K_S Q5_K_M Q6_K IQ1_S IQ1_M IQ2_XXS IQ2_XS IQ3_XXS IQ3_S IQ4_XS IQ4_NL`
+
+- `Q4_K` / `Q3_K` / `Q5_K` 分别是 `Q4_K_M` / `Q3_K_M` / `Q5_K_M` 的别名。
+- 预设按 llama.cpp 风格混用：`Q4_K_M` / `Q5_K_M` 对 `attn_v.weight`、`ffn_down.weight`、`output.weight` 用 Q6_K；`Q3_K_M` 用 Q4_K；`Q3_K_L` 用 Q5_K；其余权重用基础 K 类型。
+- 1D 归一化权重在 K/IQ/简单量化预设下保持 F32；行宽不能被 block 整除的张量自动回退 F32（会打印警告）。
+- `general.file_type` 使用 llama.cpp 的 `llama_ftype` 值；额外写入 `general.quantization_version=2`。
+- IQ 系列使用 llama.cpp 的 codebook 和 block 布局，但量化器是简化的最近邻搜索（不是 llama.cpp 的优化搜索），文件可被 llama.cpp 读取，质量略低于官方量化。IQ 预设的 `token_embd.weight` / `output.weight` 固定为 Q6_K。
+- 注意：llama.cpp 没有 `IQ2_X` 类型；`--quant IQ2_X` 会按 `IQ2_XS` 导出并提示。

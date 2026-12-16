@@ -510,6 +510,7 @@ pub(crate) fn cmd_lm_train(args: &[String]) -> Result<()> {
         rope_theta: a.f32_or("rope-theta", 10000.0)?,
         tie_embeddings: a.flag("tie-embeddings"),
         resume: a.flag("resume"),
+        accept_no_autosave: a.flag("IAcceptNoAutoSave"),
     };
     crate::llm_train::train(&opts)
 }
@@ -555,11 +556,24 @@ pub(crate) fn cmd_chat(args: &[String]) -> Result<()> {
 
 pub(crate) fn cmd_gguf(args: &[String]) -> Result<()> {
     let a = ArgMap::parse(args)?;
+    let quant = if let Some(q) = a.get("quant").or_else(|| a.get("quantization")) {
+        let u = q.trim().to_ascii_uppercase();
+        if u == "IQ2_X" {
+            eprintln!("提示: llama.cpp 没有 IQ2_X 类型，按 IQ2_XS 导出");
+        }
+        crate::gguf_quant::QuantType::parse(q)?
+    } else if a.flag("bf16") {
+        crate::gguf_quant::QuantType::BF16
+    } else if a.flag("half") || a.flag("f16") {
+        crate::gguf_quant::QuantType::F16
+    } else {
+        crate::gguf_quant::QuantType::F32
+    };
     let opts = crate::gguf::GgufOptions {
         ckpt: PathBuf::from(a.req("ckpt")?),
         bpe: PathBuf::from(a.req("bpe")?),
         out: PathBuf::from(a.req("out")?),
-        half: a.flag("half") || a.flag("f16"),
+        quant,
         name: a.get("name").map(|s| s.to_string()),
     };
     crate::gguf::convert(&opts)
@@ -627,13 +641,15 @@ Transformer LM（P1，CPU 参考实现）:
             [--seq 64] [--max-seq 512] [--batch 8] [--workers 自动=核心数]
             [--steps 1000] [--lr 3e-4] [--weight-decay 0.1] [--grad-clip 1.0]
             [--warmup 50] [--save-every 200] [--tie-embeddings] [--resume]
+            [--IAcceptNoAutoSave]   # Ctrl+C 自动保存进度；此开关关闭自动保存
   lm-generate --ckpt runs/lm.mflm --bpe runs/corpus.bpe --text "..." 
             [--max-new 64] [--temperature 0.8] [--top-k 40] [--tokens-only]
   chat      --ckpt runs/lm.mflm --bpe runs/corpus.bpe
             [--max-new 128] [--temperature 0.8] [--top-k 40] [--ctx 512]
             # 流式对话：显示“模型: ...” → “>>> ”输入 → “AI:”逐 token 输出
   gguf      --ckpt runs/lm.mflm --bpe runs/corpus.bpe --out runs/model.gguf
-            [--half|--f16] [--name 模型名]   # 导出 llama 架构 GGUF
+            [--quant F32|F16|BF16|Q4_0|Q4_1|Q5_0|Q5_1|Q8_0|Q2_K|Q3_K_S|Q3_K_M|Q3_K_L|Q4_K_S|Q4_K_M|Q5_K_S|Q5_K_M|Q6_K|IQ1_S|IQ1_M|IQ2_XXS|IQ2_XS|IQ2_X|IQ3_XXS|IQ3_S|IQ4_XS|IQ4_NL]
+            [--half|--f16] [--bf16] [--name 模型名]   # 导出 llama 架构 GGUF
 
 纯文本快速训练（txt 自动转 bin，一句话/一段话即可）:
   train-txt --txt corpus.txt --params 1M --context 512 [--ckpt runs/model.mflm]
