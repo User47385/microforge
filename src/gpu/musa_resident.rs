@@ -943,8 +943,119 @@ __device__ inline unsigned short f2bf16(float x) {
 __device__ inline float bf16_to_f32(unsigned short b) {
     return __uint_as_float((unsigned)b << 16);
 }
+
+extern "C" __global__ void k_f32_to_bf16(const float* src, unsigned short* dst, long n) {
+    long n4 = n >> 2;
+    const float4* s4 = (const float4*)src;
+    long i = blockIdx.x * (long)blockDim.x + threadIdx.x;
+    long stride = (long)gridDim.x * blockDim.x;
+    for (; i < n4; i += stride) {
+        float4 v = s4[i];
+        unsigned short* o = dst + (i << 2);
+        o[0] = f2bf16(v.x); o[1] = f2bf16(v.y);
+        o[2] = f2bf16(v.z); o[3] = f2bf16(v.w);
+    }
+    long tail = n4 << 2;
+    for (long j = tail + blockIdx.x * (long)blockDim.x + threadIdx.x; j < n; j += stride) {
+        dst[j] = f2bf16(src[j]);
+    }
+}
+typedef struct {
+    float* p;
+    float* g;
+    unsigned short* m;
+    unsigned short* v;
+    unsigned short* wb;
+    long long n;
+    long long start;
+} AdamTask;
+
+extern "C" __global__ void k_sumsq_multi(const AdamTask* tasks, int nt, float* out) {
+    int ti = blockIdx.x;
+    if (ti >= nt) return;
+    const AdamTask* T = &tasks[ti];
+    const float* p = T->g + T->start;
+    long n = (long)T->n;
+    long n4 = n >> 2;
+    const float4* p4 = (const float4*)p;
+    long i = threadIdx.x;
+    long stride = blockDim.x;
+    float s = 0.f;
+    for (; i < n4; i += stride) {
+        float4 x = p4[i];
+        s += x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w;
+    }
+    long tail = n4 << 2;
+    for (long j = tail + threadIdx.x; j < n; j += stride) s += p[j] * p[j];
+    __shared__ float sh[256];
+    sh[threadIdx.x] = s;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (threadIdx.x < off) sh[threadIdx.x] += sh[threadIdx.x + off];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) atomicAdd(out, sh[0]);
+}
+
+extern "C" __global__ void k_adamw_bf16_multi(const AdamTask* tasks, int nt,
+                                              float lr, float wd, float b1, float b2,
+                                              float eps, float bc1, float bc2,
+                                              float clip, float scale) {
+    int ti = blockIdx.x;
+    if (ti >= nt) return;
+    const AdamTask* T = &tasks[ti];
+    long start = (long)T->start;
+    long n = (long)T->n;
+    float* p = T->p + start;
+    float* g = T->g + start;
+    unsigned short* m = T->m + start;
+    unsigned short* v = T->v + start;
+    unsigned short* wb = T->wb ? T->wb + start : 0;
+    long n4 = n >> 2;
+    float4* p4 = (float4*)p;
+    float4* g4 = (float4*)g;
+    long i = threadIdx.x;
+    long stride = blockDim.x;
+    for (; i < n4; i += stride) {
+        float4 pv = p4[i], gv = g4[i];
+        unsigned short* ms = m + (i << 2);
+        unsigned short* vs = v + (i << 2);
+        float out[4];
+        for (int c = 0; c < 4; c++) {
+            float gi = reinterpret_cast<float*>(&gv)[c] * scale * clip;
+            float mi = b1 * bf16_to_f32(ms[c]) + (1.f - b1) * gi;
+            float vi = b2 * bf16_to_f32(vs[c]) + (1.f - b2) * gi * gi;
+            ms[c] = f2bf16(mi);
+            vs[c] = f2bf16(vi);
+            float mh = mi / bc1;
+            float vh = vi / bc2;
+            float pi = reinterpret_cast<float*>(&pv)[c];
+            out[c] = pi - lr * (mh * rsqrtf(vh + eps * eps) + wd * pi);
+        }
+        p4[i] = make_float4(out[0], out[1], out[2], out[3]);
+        if (wb) {
+            unsigned short* os = wb + (i << 2);
+            os[0] = f2bf16(out[0]); os[1] = f2bf16(out[1]);
+            os[2] = f2bf16(out[2]); os[3] = f2bf16(out[3]);
+        }
+    }
+    long tail = n4 << 2;
+    for (long j = tail + threadIdx.x; j < n; j += stride) {
+        float gi = g[j] * scale * clip;
+        float mi = b1 * bf16_to_f32(m[j]) + (1.f - b1) * gi;
+        float vi = b2 * bf16_to_f32(v[j]) + (1.f - b2) * gi * gi;
+        m[j] = f2bf16(mi);
+        v[j] = f2bf16(vi);
+        float mh = mi / bc1;
+        float vh = vi / bc2;
+        float pi = p[j];
+        float np = pi - lr * (mh * rsqrtf(vh + eps * eps) + wd * pi);
+        p[j] = np;
+        if (wb) wb[j] = f2bf16(np);
+    }
+}
 extern "C" __global__ void k_adamw_bf16(float* p, float* g, unsigned short* m,
-                                        unsigned short* v, long n,
+                                        unsigned short* v, unsigned short* wb, long n,
                                         float lr, float wd, float b1, float b2,
                                         float eps, float bc1, float bc2,
                                         float clip, float scale) {
@@ -968,7 +1079,9 @@ extern "C" __global__ void k_adamw_bf16(float* p, float* g, unsigned short* m,
             float mh = mi / bc1;
             float vh = vi / bc2;
             float pi = reinterpret_cast<float*>(&pv)[c];
-            reinterpret_cast<float*>(&pv)[c] = pi - lr * (mh * rsqrtf(vh + eps * eps) + wd * pi);
+            float np = pi - lr * (mh * rsqrtf(vh + eps * eps) + wd * pi);
+            reinterpret_cast<float*>(&pv)[c] = np;
+            if (wb) wb[(i << 2) + c] = f2bf16(np);
         }
         p4[i] = pv; g4[i] = gv;
     }
@@ -981,7 +1094,9 @@ extern "C" __global__ void k_adamw_bf16(float* p, float* g, unsigned short* m,
         v2[j] = f2bf16(vi);
         float mh = mi / bc1;
         float vh = vi / bc2;
-        p[j] -= lr * (mh * rsqrtf(vh + eps * eps) + wd * p[j]);
+        float np = p[j] - lr * (mh * rsqrtf(vh + eps * eps) + wd * p[j]);
+        p[j] = np;
+        if (wb) wb[j] = f2bf16(np);
     }
 }
 extern "C" __global__ void k_copy(float* dst, const float* src, long n) {
@@ -1351,6 +1466,41 @@ impl Ctx {
             eprintln!("[musa] muBLAS {kind} m={m} n={n} k={k} 失败 status={st}，退回手写 kernel");
         }
         Some(st == 0)
+    }
+
+    /// BF16 tensor-core GEMM: A/B are bf16, C is f32 (optional accumulate).
+    unsafe fn blas_gemm_bf16(
+        &self, kind: &'static str, m: usize, n: usize, k: usize,
+        pa: *mut c_void, pb: *mut c_void, pc: *mut c_void, add: bool,
+    ) -> Option<bool> {
+        let blas = self.blas.as_ref()?;
+        let ex = blas.gemm_ex?;
+        let (op_a, op_b, lda, ldb, ap, bp) = match kind {
+            "gemm_nt" => (112i32, 111i32, k, k, pb, pa),
+            "gemm_nn" => (111i32, 111i32, n, k, pb, pa),
+            "gemm_tn" => (111i32, 112i32, n, m, pb, pa),
+            _ => return Some(false),
+        };
+        let alpha = 1.0f32;
+        let beta = if add { 1.0f32 } else { 0.0f32 };
+        let t0 = std::time::Instant::now();
+        let st = ex(
+            blas.handle, op_a, op_b, n as i32, m as i32, k as i32,
+            &alpha as *const f32 as *const c_void,
+            ap as *const c_void, 14, lda as i32, // MUSA_R_16BF
+            bp as *const c_void, 14, ldb as i32,
+            &beta as *const f32 as *const c_void,
+            pc, 0, n as i32,
+            68, 0, // MUBLAS_COMPUTE_32F
+        );
+        if std::env::var_os("MFO_GPU_TRACE").is_some() {
+            eprintln!("[musa] gemm_ex(BF16) {kind} m={m} n={n} k={k} add={add} status={st} {:?}", t0.elapsed());
+        }
+        if st != 0 {
+            eprintln!("[musa] gemm_ex(BF16) {kind} m={m} n={n} k={k} 失败 status={st}，回退 FP32");
+            return Some(false);
+        }
+        Some(true)
     }
 
     unsafe fn enqueue(&self, kind: &'static str, m: usize, n: usize, k: usize,
@@ -1762,7 +1912,7 @@ fn resident_selftest(ctx: &Ctx) -> std::result::Result<String, String> {
         let t = 1u64;
         let bc1 = 1.0 - b1.powi(t as i32);
         let bc2 = 1.0 - b2.powi(t as i32);
-        let rt = RTensor { w, g, m, v, len: n, off: 0 };
+        let rt = RTensor { w, g, m, v, wb: std::ptr::null_mut(), len: n, off: 0 };
         ctx.dev_adamw(&rt, lr, wd, b1, b2, eps, bc1, bc2, 1.0, 1.0)
             .map_err(|e| e.to_string())?;
         ctx.sync().map_err(|e| e.to_string())?;
@@ -2081,16 +2231,31 @@ struct RTensor {
     g: *mut c_void,
     m: *mut c_void,
     v: *mut c_void,
+    wb: *mut c_void,
     len: usize,
     off: usize,
+}
+
+#[repr(C)]
+struct AdamTask {
+    p: *mut c_void,
+    g: *mut c_void,
+    m: *mut c_void,
+    v: *mut c_void,
+    wb: *mut c_void,
+    n: i64,
+    start: i64,
 }
 
 struct Resident {
     tensors: Vec<RTensor>,
     by_param: HashMap<(usize, usize), usize>,
     by_grad: HashMap<(usize, usize), usize>,
+    by_wdev: HashMap<usize, usize>,
     scalar: *mut c_void,
     m_bf16: bool,
+    tasks: *mut c_void,
+    ntasks: usize,
 }
 
 unsafe impl Send for Resident {}
@@ -2200,15 +2365,17 @@ impl Ctx {
     ) -> Result<()> {
         let grid = ((((t.len as u64 + 3) / 4) + 255) / 256).min(4096) as u32;
         let mut p = t.w; let mut g = t.g; let mut m = t.m; let mut v = t.v;
+        let mut wb = t.wb;
         let mut n = t.len as i64;
         let mut lr = lr; let mut wd = wd; let mut b1 = b1; let mut b2 = b2;
         let mut eps = eps; let mut bc1 = bc1; let mut bc2 = bc2;
         let mut clip = clip; let mut scale = scale;
-        let mut args: [*mut c_void; 14] = [
+        let mut args: [*mut c_void; 15] = [
             &mut p as *mut *mut c_void as *mut c_void,
             &mut g as *mut *mut c_void as *mut c_void,
             &mut m as *mut *mut c_void as *mut c_void,
             &mut v as *mut *mut c_void as *mut c_void,
+            &mut wb as *mut *mut c_void as *mut c_void,
             &mut n as *mut i64 as *mut c_void,
             &mut lr as *mut f32 as *mut c_void,
             &mut wd as *mut f32 as *mut c_void,
@@ -2221,6 +2388,44 @@ impl Ctx {
             &mut scale as *mut f32 as *mut c_void,
         ];
         self.launch_raw("k_adamw_bf16", &mut args, grid, 256)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn dev_adamw_bf16_multi(
+        &self, tasks: *mut c_void, ntasks: usize, lr: f32, wd: f32, b1: f32, b2: f32,
+        eps: f32, bc1: f32, bc2: f32, clip: f32, scale: f32,
+    ) -> Result<()> {
+        let mut tp = tasks;
+        let mut nt = ntasks as i32;
+        let mut lr = lr; let mut wd = wd; let mut b1 = b1; let mut b2 = b2;
+        let mut eps = eps; let mut bc1 = bc1; let mut bc2 = bc2;
+        let mut clip = clip; let mut scale = scale;
+        let mut args: [*mut c_void; 11] = [
+            &mut tp as *mut *mut c_void as *mut c_void,
+            &mut nt as *mut i32 as *mut c_void,
+            &mut lr as *mut f32 as *mut c_void,
+            &mut wd as *mut f32 as *mut c_void,
+            &mut b1 as *mut f32 as *mut c_void,
+            &mut b2 as *mut f32 as *mut c_void,
+            &mut eps as *mut f32 as *mut c_void,
+            &mut bc1 as *mut f32 as *mut c_void,
+            &mut bc2 as *mut f32 as *mut c_void,
+            &mut clip as *mut f32 as *mut c_void,
+            &mut scale as *mut f32 as *mut c_void,
+        ];
+        self.launch_raw("k_adamw_bf16_multi", &mut args, ntasks as u32, 256)
+    }
+
+    unsafe fn dev_sumsq_multi(&self, tasks: *mut c_void, ntasks: usize, out: *mut c_void) -> Result<()> {
+        let mut tp = tasks;
+        let mut nt = ntasks as i32;
+        let mut op = out;
+        let mut args: [*mut c_void; 3] = [
+            &mut tp as *mut *mut c_void as *mut c_void,
+            &mut nt as *mut i32 as *mut c_void,
+            &mut op as *mut *mut c_void as *mut c_void,
+        ];
+        self.launch_raw("k_sumsq_multi", &mut args, ntasks as u32, 256)
     }
 
     unsafe fn gemm_a_dev_b(
@@ -2326,10 +2531,13 @@ pub(crate) fn resident_init(
     }
     let m_bf16 = params.len() >= 100_000_000
         && std::env::var_os("MFO_ADAM_FP32").is_none();
+    let use_bf16 = m_bf16 && bf16_enabled();
+    let fuse_adam = m_bf16 && fuse_adam_enabled();
     let built = with_ctx(|c| -> Result<Resident> {
         let mut tensors = Vec::with_capacity(ranges.len());
         let mut by_param = HashMap::new();
         let mut by_grad = HashMap::new();
+        let mut by_wdev = HashMap::new();
         unsafe {
             for (idx, &(off, len)) in ranges.iter().enumerate() {
                 if len == 0
@@ -2344,6 +2552,7 @@ pub(crate) fn resident_init(
                 let mut g: *mut c_void = std::ptr::null_mut();
                 let mut m: *mut c_void = std::ptr::null_mut();
                 let mut v: *mut c_void = std::ptr::null_mut();
+                let mut wb: *mut c_void = std::ptr::null_mut();
                 let bytes = len * 4;
                 let mv_bytes = len * if m_bf16 { 2 } else { 4 };
                 if (c.rt.malloc)(&mut w, bytes) != HIP_OK
@@ -2352,6 +2561,18 @@ pub(crate) fn resident_init(
                     || (c.rt.malloc)(&mut v, mv_bytes) != HIP_OK
                 {
                     return Err(Error::msg("显存不足以常驻参数/梯度/AdamW"));
+                }
+                if use_bf16 {
+                    if (c.rt.malloc)(&mut wb, len * 2) != HIP_OK {
+                        return Err(Error::msg("显存不足以常驻 BF16 权重"));
+                    }
+                    let mut wbh = vec![0u16; len];
+                    for i in 0..len {
+                        wbh[i] = f32_to_bf16(params[off + i]);
+                    }
+                    if (c.rt.memcpy)(wb, wbh.as_ptr() as *const c_void, len * 2, MEMCPY_H2D) != HIP_OK {
+                        return Err(Error::msg("上传 BF16 权重失败"));
+                    }
                 }
                 if (c.rt.memcpy)(
                     w,
@@ -2390,16 +2611,52 @@ pub(crate) fn resident_init(
                 {
                     return Err(Error::msg("上传 Adam 状态失败"));
                 }
-                let t = RTensor { w, g, m, v, len, off };
+                let t = RTensor { w, g, m, v, wb, len, off };
                 by_param.insert((params[off..off + len].as_ptr() as usize, len), idx);
                 by_grad.insert((grads[off..off + len].as_ptr() as usize, len), idx);
+                by_wdev.insert(w as usize, idx);
                 tensors.push(t);
             }
             let mut scalar: *mut c_void = std::ptr::null_mut();
             if (c.rt.malloc)(&mut scalar, 4) != HIP_OK {
                 return Err(Error::msg("分配 norm 标量失败"));
             }
-            Ok(Resident { tensors, by_param, by_grad, scalar, m_bf16 })
+            let mut tasks: *mut c_void = std::ptr::null_mut();
+            let mut ntasks = 0usize;
+            if fuse_adam {
+                const CHUNK: usize = 1 << 18;
+                let mut list: Vec<AdamTask> = Vec::new();
+                for t in &tensors {
+                    let mut start = 0usize;
+                    while start < t.len {
+                        let n = (t.len - start).min(CHUNK);
+                        list.push(AdamTask {
+                            p: t.w,
+                            g: t.g,
+                            m: t.m,
+                            v: t.v,
+                            wb: t.wb,
+                            n: n as i64,
+                            start: start as i64,
+                        });
+                        start += n;
+                    }
+                }
+                ntasks = list.len();
+                if (c.rt.malloc)(&mut tasks, ntasks.max(1) * std::mem::size_of::<AdamTask>()) != HIP_OK {
+                    return Err(Error::msg("分配 AdamW 任务表失败"));
+                }
+                if (c.rt.memcpy)(
+                    tasks,
+                    list.as_ptr() as *const c_void,
+                    ntasks * std::mem::size_of::<AdamTask>(),
+                    MEMCPY_H2D,
+                ) != HIP_OK
+                {
+                    return Err(Error::msg("上传 AdamW 任务表失败"));
+                }
+            }
+            Ok(Resident { tensors, by_param, by_grad, by_wdev, scalar, m_bf16, tasks, ntasks })
         }
     });
     match built {
@@ -2435,6 +2692,22 @@ fn bf16_to_f32(b: u16) -> f32 {
     f32::from_bits((b as u32) << 16)
 }
 
+fn bf16_enabled() -> bool {
+    std::env::var("MFO_MUSA_BF16").map(|v| v != "0").unwrap_or(false)
+}
+
+fn fuse_adam_enabled() -> bool {
+    std::env::var("MFO_FUSE_ADAM").map(|v| v != "0").unwrap_or(false)
+}
+
+pub(crate) fn resident_bf16_weight(wdev: *mut c_void) -> Option<*mut c_void> {
+    let guard = res_global().lock().ok()?;
+    let res = guard.as_ref()?;
+    let idx = *res.by_wdev.get(&(wdev as usize))?;
+    let wb = res.tensors[idx].wb;
+    if wb.is_null() { None } else { Some(wb) }
+}
+
 pub(crate) fn resident_ready() -> bool {
     res_global().lock().map(|g| g.is_some()).unwrap_or(false)
 }
@@ -2464,8 +2737,12 @@ pub(crate) fn resident_grad_norm() -> f32 {
     let out = with_ctx(|c| -> Result<f32> {
         unsafe {
             (c.rt.memcpy)(res.scalar, [0.0f32; 1].as_ptr() as *const c_void, 4, MEMCPY_H2D);
-            for t in &res.tensors {
-                c.dev_sumsq_async(t.g, t.len, res.scalar)?;
+            if !res.tasks.is_null() && res.ntasks > 0 {
+                c.dev_sumsq_multi(res.tasks, res.ntasks, res.scalar)?;
+            } else {
+                for t in &res.tensors {
+                    c.dev_sumsq_async(t.g, t.len, res.scalar)?;
+                }
             }
             c.sync()?;
             let mut total = 0.0f32;
@@ -2504,11 +2781,15 @@ pub(crate) fn resident_step(
     let bc2 = 1.0 - b2.powi(t as i32);
     let r = with_ctx(|c| -> Result<()> {
         unsafe {
-            for tens in &res.tensors {
-                if res.m_bf16 {
-                    c.dev_adamw_bf16(tens, lr, wd, b1, b2, eps, bc1, bc2, clip, inv)?;
-                } else {
-                    c.dev_adamw(tens, lr, wd, b1, b2, eps, bc1, bc2, clip, inv)?;
+            if !res.tasks.is_null() && res.ntasks > 0 {
+                c.dev_adamw_bf16_multi(res.tasks, res.ntasks, lr, wd, b1, b2, eps, bc1, bc2, clip, inv)?;
+            } else {
+                for tens in &res.tensors {
+                    if res.m_bf16 {
+                        c.dev_adamw_bf16(tens, lr, wd, b1, b2, eps, bc1, bc2, clip, inv)?;
+                    } else {
+                        c.dev_adamw(tens, lr, wd, b1, b2, eps, bc1, bc2, clip, inv)?;
+                    }
                 }
             }
             c.sync()
@@ -3377,6 +3658,34 @@ impl Ctx {
         c: *mut c_void,
         add: bool,
     ) -> Result<()> {
+        if bf16_enabled() {
+            let abytes = m.saturating_mul(k) * 2;
+            let bbytes = k.saturating_mul(n) * 2;
+            let ab = self.buffer(abytes)?;
+            if let Err(e) = self.dev_convert_bf16(a, ab, m * k) {
+                self.release(ab, abytes);
+                return Err(e);
+            }
+            let (bb, brel, bbsz, b_owned) = if let Some(wb) = resident_bf16_weight(b) {
+                (wb, false, 0usize, false)
+            } else {
+                let bp = self.buffer(bbytes)?;
+                if let Err(e) = self.dev_convert_bf16(b, bp, k * n) {
+                    self.release(ab, abytes);
+                    self.release(bp, bbytes);
+                    return Err(e);
+                }
+                (bp, true, bbytes, true)
+            };
+            let _ = b_owned;
+            let ok = self.blas_gemm_bf16(kind, m, n, k, ab, bb, c, add);
+            self.release(ab, abytes);
+            if brel { self.release(bb, bbsz); }
+            if let Some(true) = ok {
+                return Ok(());
+            }
+            // BF16 unsupported/failed: fall through to the FP32/TF32 path.
+        }
         self.enqueue(kind, m, n, k, a, b, c, add)
     }
 
@@ -3389,6 +3698,20 @@ impl Ctx {
             &mut n as *mut i64 as *mut c_void,
         ];
         self.launch_raw("k_zero", &mut args, grid, 256)
+    }
+
+    unsafe fn dev_convert_bf16(&self, src: *mut c_void, dst: *mut c_void, len: usize) -> Result<()> {
+        if len == 0 { return Ok(()); }
+        let grid = ((((len as u64 + 3) / 4) + 255) / 256).min(4096) as u32;
+        let mut sp = src;
+        let mut dp = dst;
+        let mut n = len as i64;
+        let mut args: [*mut c_void; 3] = [
+            &mut sp as *mut *mut c_void as *mut c_void,
+            &mut dp as *mut *mut c_void as *mut c_void,
+            &mut n as *mut i64 as *mut c_void,
+        ];
+        self.launch_raw("k_f32_to_bf16", &mut args, grid, 256)
     }
 
     unsafe fn dev_copy(&self, dst: *mut c_void, src: *mut c_void, len: usize) -> Result<()> {

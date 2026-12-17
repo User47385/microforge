@@ -629,3 +629,17 @@ timeout 180 ./mforge --no-admin lm-train ... --steps 1
 - `general.file_type` 使用 llama.cpp 的 `llama_ftype` 值；额外写入 `general.quantization_version=2`。
 - IQ 系列使用 llama.cpp 的 codebook 和 block 布局，但量化器是简化的最近邻搜索（不是 llama.cpp 的优化搜索），文件可被 llama.cpp 读取，质量略低于官方量化。IQ 预设的 `token_embd.weight` / `output.weight` 固定为 Q6_K。
 - 注意：llama.cpp 没有 `IQ2_X` 类型；`--quant IQ2_X` 会按 `IQ2_XS` 导出并提示。
+
+## 冲 5000 tok/s：BF16 GEMM + 融合 AdamW（S4000）
+
+目标核算：1.7B、batch8×seq256 的 6ND 是 20.62 TFLOP/step；5000 tok/s ≈ 0.41s/step ≈ 50 TFLOPS。S4000 FP32 峰值 25T、TF32 50T，所以 **TF32 路线物理上到不了 5000**，必须上 **BF16（100T）**，并让优化器/attention 不再拖后腿。
+
+新增两个 opt-in 开关（默认关闭，出现异常可随时回退到已验证的 808 tok/s 路径）：
+
+- `MFO_MUSA_BF16=1`：常驻权重保留 BF16 副本；`gemm_dev3_async` 的 A 按需转 BF16，权重 B 直接用 BF16 副本，走 `mublasGemmEx`（A/B=BF16、C=f32、`MUBLAS_COMPUTE_32F`）；dW 的两个激活也转 BF16。BF16 GEMM 失败/不可用自动回退 FP32/TF32。BF16 权重由 AdamW kernel 在更新时同步写回（`k_adamw_bf16` / 多任务版）。
+- `MFO_FUSE_ADAM=1`：把 225 个张量的 AdamW 合并成一个 `k_adamw_bf16_multi` 多任务 kernel（按 262144 元素切 task，设备任务表），`g` 的平方和也合并成一次 `k_sumsq_multi`，不再每张量 launch。
+
+已知限制（等真卡验证时优先看）：
+- 这轮只把 **FFN/attention 投影 GEMM** 搬上 BF16；**batched attention 仍是 f32/TF32**，这是 5000 的最大剩余瓶颈（当前约 21ms/层反向 + 前向）。下一步应是 BF16 batched attention 或 FlashAttention 式分块融合。
+- 本轮没有真卡，BF16/融合 kernel **未做数值和性能实测**；首次上卡建议先分别跑 `MFO_MUSA_BF16=1`（不融合）和 `MFO_FUSE_ADAM=1`（不 BF16），再一起开。
+- 默认不开启时行为与已验证的 808 tok/s 版本一致。
