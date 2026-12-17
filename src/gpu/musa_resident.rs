@@ -7,6 +7,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use super::dl::LibHandle;
@@ -1111,6 +1112,38 @@ extern "C" __global__ void k_copy(float* dst, const float* src, long n) {
     if (j < n) dst[j] = src[j];
 }
 
+extern "C" __global__ void rmsnorm_bwd_dx_add_k(const float* x, const float* dy, const float* w,
+                                                float* dx, const float* res, float* invbuf,
+                                                int n, int d, float eps) {
+    int row = blockIdx.x;
+    if (row >= n) return;
+    int tid = threadIdx.x;
+    const float* xr = x + (long)row * d;
+    const float* dyr = dy + (long)row * d;
+    float* dxr = dx + (long)row * d;
+    const float* rr = res + (long)row * d;
+    __shared__ float red[256];
+    float s = 0.f;
+    for (int i = tid; i < d; i += blockDim.x) s += xr[i] * xr[i];
+    s = bsum(red, s);
+    float inv = rsqrtf(s / (float)d + eps);
+    invbuf[row] = inv;
+    float mean = 0.f;
+    for (int i = tid; i < d; i += blockDim.x) mean += dyr[i] * w[i] * (xr[i] * inv);
+    mean = bsum(red, mean) / (float)d;
+    for (int i = tid; i < d; i += blockDim.x) {
+        float xh = xr[i] * inv;
+        dxr[i] = rr[i] + inv * (dyr[i] * w[i] - xh * mean);
+    }
+}
+extern "C" __global__ void rmsnorm_bwd_dgamma_k(const float* x, const float* dy, const float* invbuf,
+                                                float* dg, int n, int d) {
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= d) return;
+    float s = 0.f;
+    for (int r = 0; r < n; r++) s += dy[(long)r * d + col] * x[(long)r * d + col] * invbuf[r];
+    dg[col] = s;
+}
 extern "C" __global__ void attn_softmax_k(const float* s, float* p, int T, float scale, int pad) {
     (void)pad;
     int idx = blockIdx.x;
@@ -2532,6 +2565,7 @@ pub(crate) fn resident_init(
     let m_bf16 = params.len() >= 100_000_000
         && std::env::var_os("MFO_ADAM_FP32").is_none();
     let use_bf16 = m_bf16 && bf16_enabled();
+    BF16_ACTIVE.store(use_bf16, Ordering::Relaxed);
     let fuse_adam = m_bf16 && fuse_adam_enabled();
     let built = with_ctx(|c| -> Result<Resident> {
         let mut tensors = Vec::with_capacity(ranges.len());
@@ -2692,8 +2726,14 @@ fn bf16_to_f32(b: u16) -> f32 {
     f32::from_bits((b as u32) << 16)
 }
 
+static BF16_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 fn bf16_enabled() -> bool {
-    std::env::var("MFO_MUSA_BF16").map(|v| v != "0").unwrap_or(false)
+    std::env::var("MFO_MUSA_BF16").map(|v| v != "0").unwrap_or(true)
+}
+
+fn bf16_active() -> bool {
+    BF16_ACTIVE.load(Ordering::Relaxed)
 }
 
 fn fuse_adam_enabled() -> bool {
@@ -3590,6 +3630,7 @@ pub(crate) fn resident_path_check() -> std::result::Result<String, String> {
 // ---------------------------------------------------------------------------
 
 struct LayerBufs {
+    xmid: *mut c_void,
     xn2: *mut c_void,
     gate: *mut c_void,
     up: *mut c_void,
@@ -3658,7 +3699,7 @@ impl Ctx {
         c: *mut c_void,
         add: bool,
     ) -> Result<()> {
-        if bf16_enabled() {
+        if bf16_active() {
             let abytes = m.saturating_mul(k) * 2;
             let bbytes = k.saturating_mul(n) * 2;
             let ab = self.buffer(abytes)?;
@@ -3728,7 +3769,12 @@ impl Ctx {
     }
 
     unsafe fn dev_sumsq_async(&self, g: *mut c_void, len: usize, out: *mut c_void) -> Result<()> {
-        let grid = ((((len as u64 + 3) / 4) + 255) / 256).min(4096) as u32;
+        let cap: u64 = std::env::var("MFO_SUMSQ_BLOCKS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(256)
+            .clamp(1, 65536);
+        let grid = ((((len as u64 + 3) / 4) + 255) / 256).min(cap) as u32;
         let mut gp = g;
         let mut n = len as i64;
         let mut op = out;
@@ -3750,6 +3796,7 @@ impl Ctx {
         let mut v = Vec::with_capacity(layers);
         for _ in 0..layers {
             v.push(LayerBufs {
+                xmid: self.alloc_f32(n * d)?,
                 xn2: self.alloc_f32(n * d)?,
                 gate: self.alloc_f32(n * f)?,
                 up: self.alloc_f32(n * f)?,
@@ -3782,7 +3829,7 @@ pub(crate) fn ffn_forward(
         c.ensure_ffn(layers, n, d, f)?;
         let g = ffn_cache().lock().unwrap();
         let cache = g.as_ref().ok_or_else(|| Error::msg("FFN cache 未初始化"))?;
-        let xd = c.buffer(n * d * 4)?;
+        let xd = cache.layers[l].xmid;
         let gd = c.buffer(d * 4)?;
         let od = c.buffer(n * d * 4)?;
         let res = (|| {
@@ -3839,7 +3886,6 @@ pub(crate) fn ffn_forward(
             let _ = pad;
             Ok(())
         })();
-        c.release(xd, n * d * 4);
         c.release(gd, d * 4);
         c.release(od, n * d * 4);
         res
@@ -3880,7 +3926,9 @@ pub(crate) fn ffn_backward(
         let lay = &cc.layers[l];
         let dd = c.buffer(n * d * 4)?;
         let res = (|| {
+            let t0 = std::time::Instant::now();
             c.up(dd, dcur)?;
+            let t_up = t0.elapsed();
             c.gemm_dev3_async("gemm_tn", d, f, n, dd, lay.h, g2d, false)?; // dW2
             c.gemm_dev3_async("gemm_nn", n, f, d, dd, w2d, cc.dffn, false)?; // dffn
             let total = n * f;
@@ -3903,12 +3951,19 @@ pub(crate) fn ffn_backward(
             c.gemm_dev3_async("gemm_tn", f, d, n, cc.dup, lay.xn2, g3d, false)?; // dW3
             c.gemm_dev3_async("gemm_nn", n, d, f, cc.dgate, w1d, cc.tmp, false)?;
             c.gemm_dev3_async("gemm_nn", n, d, f, cc.dup, w3d, cc.tmp, true)?;
+            let t_gemm = t0.elapsed();
             c.sync()?;
+            let t_sync = t0.elapsed();
             let mut dxn2 = vec![0.0f32; n * d];
             c.down(cc.tmp, &mut dxn2)?;
+            let t_down = t0.elapsed();
             crate::transformer::rmsnorm_bwd_batch(xmid, gamma, &dxn2, dxmid, dgamma, n, d);
+            let t_rms = t0.elapsed();
             for i in 0..n * d {
                 dxmid[i] += dcur[i];
+            }
+            if (l == 0 || l + 1 == layers) && std::env::var_os("MFO_LAYER_TIME").is_some() {
+                eprintln!("[layer] ffn l={l} up={t_up:?} gemm={t_gemm:?} sync={t_sync:?} down={t_down:?} rms={t_rms:?} total={:?}", t0.elapsed());
             }
             Ok(())
         })();
@@ -3933,6 +3988,7 @@ pub(crate) fn ffn_backward(
 // ---------------------------------------------------------------------------
 
 struct AttnBufs {
+    xin: *mut c_void,
     xn1: *mut c_void,
     q: *mut c_void,
     ctx: *mut c_void,
@@ -3984,6 +4040,7 @@ impl Ctx {
         let mut v = Vec::with_capacity(layers);
         for _ in 0..layers {
             v.push(AttnBufs {
+                xin: self.alloc_f32(b * t * d)?,
                 xn1: self.alloc_f32(b * t * d)?,
                 q: self.alloc_f32(b * t * d)?,
                 ctx: self.alloc_f32(b * t * d)?,
@@ -4273,7 +4330,7 @@ pub(crate) fn attention_forward_resident(
         let cache = attn_cache().lock().unwrap();
         let cc = cache.as_ref().ok_or_else(|| Error::msg("attention cache 未初始化"))?;
         let lay = &cc.layers[l];
-        let xd = c.buffer(n * d * 4)?;
+        let xd = lay.xin;
         let gd = c.buffer(d * 4)?;
         let kt = c.buffer(n * d * 4)?;
         let vt = c.buffer(n * d * 4)?;
@@ -4323,7 +4380,6 @@ pub(crate) fn attention_forward_resident(
             c.down(odb, out_xmid)?;
             Ok(())
         })();
-        c.release(xd, n * d * 4);
         c.release(gd, d * 4);
         c.release(kt, n * d * 4);
         c.release(vt, n * d * 4);
@@ -4373,14 +4429,17 @@ pub(crate) fn attention_backward_resident(
         let cob = c.buffer(t * (hd / 2) * 4)?;
         let sib = c.buffer(t * (hd / 2) * 4)?;
         let res = (|| {
+            let t0 = std::time::Instant::now();
             c.up(dd, d_xmid)?;
             c.up(cob, cos)?;
             c.up(sib, sin)?;
+            let t_up = t0.elapsed();
             // dWo = d_xmid^T · ctx
             c.gemm_dev3_async("gemm_tn", d, d, n, dd, lay.ctx, god, false)?;
             // d_ctx = d_xmid · Wo^T
             c.gemm_dev3_async("gemm_nn", n, d, d, dd, od, cc.dctx, false)?;
             let scale = 1.0f32 / (hd as f32).sqrt();
+            let t_pre = t0.elapsed();
             if cc.batched {
                 c.attn_bwd_batched(
                     lay.q, lay.kv_k, lay.kv_v, lay.p,
@@ -4394,6 +4453,7 @@ pub(crate) fn attention_backward_resident(
                     cc.probs_half,
                 )?;
             }
+            let t_attn = t0.elapsed();
             c.rope_dev(cc.dq, cc.dk, cob, sib, n, t, nh, hd / 2, d, true)?;
             // dWq/dWk/dWv
             c.gemm_dev3_async("gemm_tn", d, d, n, cc.dq, lay.xn1, gqd, false)?;
@@ -4403,12 +4463,19 @@ pub(crate) fn attention_backward_resident(
             c.gemm_dev3_async("gemm_nn", n, d, d, cc.dq, qd, cc.dxn1, false)?;
             c.gemm_dev3_async("gemm_nn", n, d, d, cc.dk, kd, cc.dxn1, true)?;
             c.gemm_dev3_async("gemm_nn", n, d, d, cc.dv, vd, cc.dxn1, true)?;
+            let t_gemm = t0.elapsed();
             c.sync()?;
+            let t_sync = t0.elapsed();
             let mut dxn1 = vec![0.0f32; n * d];
             c.down(cc.dxn1, &mut dxn1)?;
+            let t_down = t0.elapsed();
             crate::transformer::rmsnorm_bwd_batch(x_in, gamma1, &dxn1, dx_in, dgamma1, n, d);
+            let t_rms = t0.elapsed();
             for i in 0..n * d {
                 dx_in[i] += d_xmid[i];
+            }
+            if (l == 0 || l + 1 == layers) && std::env::var_os("MFO_LAYER_TIME").is_some() {
+                eprintln!("[layer] attn l={l} up={t_up:?} pre={t_pre:?} attnbwd={t_attn:?} gemm={t_gemm:?} sync={t_sync:?} down={t_down:?} rms={t_rms:?} total={:?}", t0.elapsed());
             }
             Ok(())
         })();
@@ -4427,6 +4494,258 @@ pub(crate) fn attention_backward_resident(
             eprintln!("attention device 反向: HIP context 不可用");
             false
         }
+    }
+}
+
+
+/// Fully device-resident backward for all layers (MUSA).
+///
+/// `x_in`/`xmid` are cached by the forward pass; dcur stays on the device
+/// between layers and is downloaded once at the end.  Norm gains are host
+/// parameters (1D tensors are not in `resident_ranges`), so gamma is uploaded
+/// per layer and all dgamma segments are written to device scratch and added
+/// to the host gradient buffer once at the end.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn backward_layers_device(
+    cfg: &crate::transformer::TransformerConfig,
+    p: &[f32],
+    g: &mut [f32],
+    dcur: &[f32],
+    cos: &[f32],
+    sin: &[f32],
+    n: usize,
+    b: usize,
+    t: usize,
+) -> Option<Vec<f32>> {
+    if !resident_ready() || !enabled() || t == 0 || t > cfg.max_seq {
+        return None;
+    }
+    let d = cfg.d_model;
+    let f = cfg.d_ff;
+    let nh = cfg.n_heads;
+    let hd = d / nh;
+    let layers = cfg.n_layers;
+    let specs = crate::transformer::tensor_specs(cfg);
+    let mut offs: HashMap<String, usize> = HashMap::new();
+    for s in &specs {
+        offs.insert(s.name.clone(), s.offset);
+    }
+    let off = |name: &str| -> Option<usize> { offs.get(name).copied() };
+    let r = with_ctx(|c| -> Result<Vec<f32>> {
+        unsafe {
+            c.ensure_ffn(layers, n, d, f)?;
+            c.ensure_attn(layers, b, t, t, d, nh, hd)?;
+            let ffn = ffn_cache().lock().unwrap();
+            let fc = ffn.as_ref().ok_or_else(|| Error::msg("FFN cache 未初始化"))?;
+            let attn = attn_cache().lock().unwrap();
+            let ac = attn.as_ref().ok_or_else(|| Error::msg("attention cache 未初始化"))?;
+            let dcur_dev = c.buffer(n * d * 4)?;
+            let dg_dev = c.buffer(2 * layers * d * 4)?;
+            let invbuf = c.buffer(n * 4)?;
+            let normbuf = c.buffer(d * 4)?;
+            let cosb = c.buffer(t * (hd / 2) * 4)?;
+            let sinb = c.buffer(t * (hd / 2) * 4)?;
+            let res = (|| -> Result<Vec<f32>> {
+                c.up(dcur_dev, dcur)?;
+                c.up(cosb, cos)?;
+                c.up(sinb, sin)?;
+                for l in (0..layers).rev() {
+                    // ---------------- FFN ----------------
+                    let lay = &fc.layers[l];
+                    let base = |name: &str| -> Result<usize> {
+                        off(&format!("blk.{l}.{name}"))
+                            .ok_or_else(|| Error::msg(format!("找不到张量 blk.{l}.{name}")))
+                    };
+                    let w1o = base("ffn_gate.weight")?;
+                    let w3o = base("ffn_up.weight")?;
+                    let w2o = base("ffn_down.weight")?;
+                    let n2o = base("ffn_norm.weight")?;
+                    let (Some(w1d), Some(w3d), Some(w2d)) = (
+                        resident_weight_ptr(&p[w1o..w1o + f * d]),
+                        resident_weight_ptr(&p[w3o..w3o + f * d]),
+                        resident_weight_ptr(&p[w2o..w2o + d * f]),
+                    ) else { return Err(Error::msg("FFN 权重未常驻")) };
+                    let (Some(g1d), Some(g3d), Some(g2d)) = (
+                        resident_grad_ptr(&g[w1o..w1o + f * d]),
+                        resident_grad_ptr(&g[w3o..w3o + f * d]),
+                        resident_grad_ptr(&g[w2o..w2o + d * f]),
+                    ) else { return Err(Error::msg("FFN 梯度未常驻")) };
+                    c.up(normbuf, &p[n2o..n2o + d])?;
+                    c.gemm_dev3_async("gemm_tn", d, f, n, dcur_dev, lay.h, g2d, false)?;
+                    c.gemm_dev3_async("gemm_nn", n, f, d, dcur_dev, w2d, fc.dffn, false)?;
+                    let total = n * f;
+                    let mut gp = lay.gate;
+                    let mut up2 = lay.up;
+                    let mut df = fc.dffn;
+                    let mut da = fc.dgate;
+                    let mut dup = fc.dup;
+                    let mut nn = total as i64;
+                    let mut args: [*mut c_void; 6] = [
+                        &mut gp as *mut *mut c_void as *mut c_void,
+                        &mut up2 as *mut *mut c_void as *mut c_void,
+                        &mut df as *mut *mut c_void as *mut c_void,
+                        &mut da as *mut *mut c_void as *mut c_void,
+                        &mut dup as *mut *mut c_void as *mut c_void,
+                        &mut nn as *mut i64 as *mut c_void,
+                    ];
+                    c.launch_raw("silu_bwd_k", &mut args, ((total as u64 + 255) / 256).min(4096) as u32, 256)?;
+                    c.gemm_dev3_async("gemm_tn", f, d, n, fc.dgate, lay.xn2, g1d, false)?;
+                    c.gemm_dev3_async("gemm_tn", f, d, n, fc.dup, lay.xn2, g3d, false)?;
+                    c.gemm_dev3_async("gemm_nn", n, d, f, fc.dgate, w1d, fc.tmp, false)?;
+                    c.gemm_dev3_async("gemm_nn", n, d, f, fc.dup, w3d, fc.tmp, true)?;
+                    let mut xp = lay.xmid;
+                    let mut dyp = fc.tmp;
+                    let mut wp = normbuf;
+                    let mut dxp = dcur_dev;
+                    let mut resp = dcur_dev;
+                    let mut invp = invbuf;
+                    let mut ni = n as i32;
+                    let mut di = d as i32;
+                    let mut eps = 1e-5f32;
+                    let mut rargs: [*mut c_void; 9] = [
+                        &mut xp as *mut *mut c_void as *mut c_void,
+                        &mut dyp as *mut *mut c_void as *mut c_void,
+                        &mut wp as *mut *mut c_void as *mut c_void,
+                        &mut dxp as *mut *mut c_void as *mut c_void,
+                        &mut resp as *mut *mut c_void as *mut c_void,
+                        &mut invp as *mut *mut c_void as *mut c_void,
+                        &mut ni as *mut i32 as *mut c_void,
+                        &mut di as *mut i32 as *mut c_void,
+                        &mut eps as *mut f32 as *mut c_void,
+                    ];
+                    c.launch_raw("rmsnorm_bwd_dx_add_k", &mut rargs, n as u32, 256)?;
+                    let mut xp2 = lay.xmid;
+                    let mut dyp2 = fc.tmp;
+                    let mut invp2 = invbuf;
+                    let mut dgp = (dg_dev as *mut u8).add((2 * l) * d * 4) as *mut c_void;
+                    let mut ni2 = n as i32;
+                    let mut di2 = d as i32;
+                    let mut gargs: [*mut c_void; 6] = [
+                        &mut xp2 as *mut *mut c_void as *mut c_void,
+                        &mut dyp2 as *mut *mut c_void as *mut c_void,
+                        &mut invp2 as *mut *mut c_void as *mut c_void,
+                        &mut dgp as *mut *mut c_void as *mut c_void,
+                        &mut ni2 as *mut i32 as *mut c_void,
+                        &mut di2 as *mut i32 as *mut c_void,
+                    ];
+                    c.launch_raw("rmsnorm_bwd_dgamma_k", &mut gargs, d.div_ceil(256) as u32, 256)?;
+
+                    // ---------------- Attention ----------------
+                    let lay = &ac.layers[l];
+                    let wqo = base("attn_q.weight")?;
+                    let wko = base("attn_k.weight")?;
+                    let wvo = base("attn_v.weight")?;
+                    let woo = base("attn_output.weight")?;
+                    let n1o = base("attn_norm.weight")?;
+                    let (Some(qd), Some(kd), Some(vd), Some(od)) = (
+                        resident_weight_ptr(&p[wqo..wqo + d * d]),
+                        resident_weight_ptr(&p[wko..wko + d * d]),
+                        resident_weight_ptr(&p[wvo..wvo + d * d]),
+                        resident_weight_ptr(&p[woo..woo + d * d]),
+                    ) else { return Err(Error::msg("attention 权重未常驻")) };
+                    let (Some(gqd), Some(gkd), Some(gvd), Some(god)) = (
+                        resident_grad_ptr(&g[wqo..wqo + d * d]),
+                        resident_grad_ptr(&g[wko..wko + d * d]),
+                        resident_grad_ptr(&g[wvo..wvo + d * d]),
+                        resident_grad_ptr(&g[woo..woo + d * d]),
+                    ) else { return Err(Error::msg("attention 梯度未常驻")) };
+                    c.up(normbuf, &p[n1o..n1o + d])?;
+                    c.gemm_dev3_async("gemm_tn", d, d, n, dcur_dev, lay.ctx, god, false)?;
+                    c.gemm_dev3_async("gemm_nn", n, d, d, dcur_dev, od, ac.dctx, false)?;
+                    let scale = 1.0f32 / (hd as f32).sqrt();
+                    if ac.batched {
+                        c.attn_bwd_batched(
+                            lay.q, lay.kv_k, lay.kv_v, lay.p,
+                            ac.dctx, ac.dq, ac.dk, ac.dv, ac.probs, ac.dsmat,
+                            b, t, d, nh, hd, scale,
+                        )?;
+                    } else {
+                        c.attn_bwd_dev(
+                            lay.q, ac.dctx, lay.kv_k, lay.kv_v,
+                            ac.dq, ac.dk, ac.dv, ac.probs, ac.dsmat,
+                            b, t, t, d, nh, hd, scale, ac.probs_half,
+                        )?;
+                    }
+                    c.rope_dev(ac.dq, ac.dk, cosb, sinb, n, t, nh, hd / 2, d, true)?;
+                    c.gemm_dev3_async("gemm_tn", d, d, n, ac.dq, lay.xn1, gqd, false)?;
+                    c.gemm_dev3_async("gemm_tn", d, d, n, ac.dk, lay.xn1, gkd, false)?;
+                    c.gemm_dev3_async("gemm_tn", d, d, n, ac.dv, lay.xn1, gvd, false)?;
+                    c.gemm_dev3_async("gemm_nn", n, d, d, ac.dq, qd, ac.dxn1, false)?;
+                    c.gemm_dev3_async("gemm_nn", n, d, d, ac.dk, kd, ac.dxn1, true)?;
+                    c.gemm_dev3_async("gemm_nn", n, d, d, ac.dv, vd, ac.dxn1, true)?;
+                    let mut xp = lay.xin;
+                    let mut dyp = ac.dxn1;
+                    let mut wp = normbuf;
+                    let mut dxp = dcur_dev;
+                    let mut resp = dcur_dev;
+                    let mut invp = invbuf;
+                    let mut ni = n as i32;
+                    let mut di = d as i32;
+                    let mut eps = 1e-5f32;
+                    let mut rargs: [*mut c_void; 9] = [
+                        &mut xp as *mut *mut c_void as *mut c_void,
+                        &mut dyp as *mut *mut c_void as *mut c_void,
+                        &mut wp as *mut *mut c_void as *mut c_void,
+                        &mut dxp as *mut *mut c_void as *mut c_void,
+                        &mut resp as *mut *mut c_void as *mut c_void,
+                        &mut invp as *mut *mut c_void as *mut c_void,
+                        &mut ni as *mut i32 as *mut c_void,
+                        &mut di as *mut i32 as *mut c_void,
+                        &mut eps as *mut f32 as *mut c_void,
+                    ];
+                    c.launch_raw("rmsnorm_bwd_dx_add_k", &mut rargs, n as u32, 256)?;
+                    let mut xp2 = lay.xin;
+                    let mut dyp2 = ac.dxn1;
+                    let mut invp2 = invbuf;
+                    let mut dgp = (dg_dev as *mut u8).add((2 * l + 1) * d * 4) as *mut c_void;
+                    let mut ni2 = n as i32;
+                    let mut di2 = d as i32;
+                    let mut gargs: [*mut c_void; 6] = [
+                        &mut xp2 as *mut *mut c_void as *mut c_void,
+                        &mut dyp2 as *mut *mut c_void as *mut c_void,
+                        &mut invp2 as *mut *mut c_void as *mut c_void,
+                        &mut dgp as *mut *mut c_void as *mut c_void,
+                        &mut ni2 as *mut i32 as *mut c_void,
+                        &mut di2 as *mut i32 as *mut c_void,
+                    ];
+                    c.launch_raw("rmsnorm_bwd_dgamma_k", &mut gargs, d.div_ceil(256) as u32, 256)?;
+                }
+                c.sync()?;
+                let mut out = vec![0.0f32; n * d];
+                c.down(dcur_dev, &mut out)?;
+                let mut dgh = vec![0.0f32; 2 * layers * d];
+                c.down(dg_dev, &mut dgh)?;
+                let mask = 0x3f;
+                for (i, &v) in dgh.iter().enumerate() {
+                    let l = (i / (2 * d)).min(layers - 1);
+                    let kind = (i / d) % 2;
+                    let col = i % d;
+                    let name = if kind == 0 {
+                        format!("blk.{l}.ffn_norm.weight")
+                    } else {
+                        format!("blk.{l}.attn_norm.weight")
+                    };
+                    if let Some(o) = off(&name) {
+                        let idx = o + col;
+                        if idx < g.len() { g[idx] += v; }
+                    }
+                }
+                let _ = mask;
+                Ok(out)
+            })();
+            let _ = (c.release(dcur_dev, n * d * 4), c.release(dg_dev, 2 * layers * d * 4));
+            let _ = (c.release(invbuf, n * 4), c.release(normbuf, d * 4));
+            let _ = (c.release(cosb, t * (hd / 2) * 4), c.release(sinb, t * (hd / 2) * 4));
+            res
+        }
+    });
+    match r {
+        Some(Ok(v)) => Some(v),
+        Some(Err(e)) => {
+            eprintln!("device 反向循环失败: {e}");
+            None
+        }
+        None => None,
     }
 }
 

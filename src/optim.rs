@@ -871,19 +871,50 @@ mod tests {
 pub fn global_norm_skip(grads: &[f32], skip: &[(usize, usize)]) -> f32 {
     let mut ranges: Vec<(usize, usize)> = skip.iter().copied().filter(|&(_, l)| l > 0).collect();
     ranges.sort_unstable();
-    let mut sum = 0.0f64;
+    // Complement ranges (the host-side embedding table in the resident path).
+    let mut comp: Vec<(usize, usize)> = Vec::new();
     let mut pos = 0usize;
     for (off, len) in ranges {
         let end = off.min(grads.len());
         if end > pos {
-            for &g in &grads[pos..end] {
-                sum += (g as f64) * (g as f64);
-            }
+            comp.push((pos, end));
         }
         pos = pos.max(end.saturating_add(len).min(grads.len()));
     }
     if pos < grads.len() {
-        for &g in &grads[pos..] {
+        comp.push((pos, grads.len()));
+    }
+    let total: usize = comp.iter().map(|&(a, b)| b - a).sum();
+    if total >= 65536 {
+        let nt = par_threads().max(1);
+        let mut sum = 0.0f64;
+        for (lo, hi) in comp {
+            let nt = nt.min((hi - lo).div_ceil(16384)).max(1);
+            let chunk = (hi - lo).div_ceil(nt);
+            let parts = std::thread::scope(|s| {
+                let mut hs = Vec::with_capacity(nt);
+                for t in 0..nt {
+                    let a = lo + t * chunk;
+                    let b = (lo + (t + 1) * chunk).min(hi);
+                    if a < b {
+                        hs.push(s.spawn(move || crate::kernels::sumsq_f64(&grads[a..b])));
+                    }
+                }
+                let mut all = Vec::with_capacity(hs.len());
+                for h in hs {
+                    all.push(h.join().unwrap());
+                }
+                all
+            });
+            for p in parts {
+                sum += p;
+            }
+        }
+        return sum.sqrt() as f32;
+    }
+    let mut sum = 0.0f64;
+    for (lo, hi) in comp {
+        for &g in &grads[lo..hi] {
             sum += (g as f64) * (g as f64);
         }
     }
@@ -922,35 +953,52 @@ impl AdamW {
         let mut ranges: Vec<(usize, usize)> = skip.iter().copied().filter(|&(_, l)| l > 0).collect();
         ranges.sort_unstable();
         let mut pos = 0usize;
-        let mut apply = |lo: usize, hi: usize, m: &mut [f32], v: &mut [f32]| {
-            if lo >= hi {
-                return;
-            }
-            adamw_apply(
-                &mut params[lo..hi],
-                &mut m[lo..hi],
-                &mut v[lo..hi],
-                &grads[lo..hi],
-                scale,
-                b1,
-                b2,
-                bc1,
-                bc2,
-                self.lr as f64,
-                self.eps as f64,
-                self.weight_decay as f64,
-            );
-        };
+        let lr = self.lr as f64;
+        let eps = self.eps as f64;
+        let wd = self.weight_decay as f64;
+        let mut comp: Vec<(usize, usize)> = Vec::new();
         for (off, len) in ranges {
             let lo = pos;
             let hi = off.min(n);
             if hi > lo {
-                apply(lo, hi, &mut self.m, &mut self.v);
+                comp.push((lo, hi));
             }
             pos = pos.max(hi.saturating_add(len).min(n));
         }
         if pos < n {
-            apply(pos, n, &mut self.m, &mut self.v);
+            comp.push((pos, n));
+        }
+        let nt_all = par_threads().max(1);
+        for (lo, hi) in comp {
+            if hi - lo < 65536 {
+                adamw_apply(
+                    &mut params[lo..hi], &mut self.m[lo..hi], &mut self.v[lo..hi],
+                    &grads[lo..hi], scale, b1, b2, bc1, bc2, lr, eps, wd,
+                );
+                continue;
+            }
+            let nt = nt_all.min((hi - lo).div_ceil(16384)).max(1);
+            let chunk = (hi - lo).div_ceil(nt);
+            let mut p_rest = &mut params[lo..hi];
+            let mut m_rest = &mut self.m[lo..hi];
+            let mut v_rest = &mut self.v[lo..hi];
+            let mut g_off = lo;
+            std::thread::scope(|s| {
+                while !p_rest.is_empty() {
+                    let k = p_rest.len().min(chunk);
+                    let (pc, p2) = p_rest.split_at_mut(k);
+                    let (mc, m2) = m_rest.split_at_mut(k);
+                    let (vc, v2) = v_rest.split_at_mut(k);
+                    let gc = &grads[g_off..g_off + k];
+                    g_off += k;
+                    p_rest = p2;
+                    m_rest = m2;
+                    v_rest = v2;
+                    s.spawn(move || {
+                        adamw_apply(pc, mc, vc, gc, scale, b1, b2, bc1, bc2, lr, eps, wd);
+                    });
+                }
+            });
         }
         self.t = next_t;
         Ok(())

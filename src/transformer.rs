@@ -3114,8 +3114,20 @@ impl Transformer {
         let t_final = t_b0.elapsed();
         let t_l0 = std::time::Instant::now();
         // ---- layers, last to first ---------------------------------------
-        for l in (0..cfg.n_layers).rev() {
-            layer_backward_batch(cfg, l, p, g, ws, batch, t);
+        let mut device_layers = false;
+        #[cfg(feature = "gpu")]
+        if crate::gpu::hip::resident_ready() {
+            if let Some(dc) = crate::gpu::hip::backward_layers_device(
+                cfg, p, g, &ws.dcur, &ws.cos, &ws.sin, n, batch, t,
+            ) {
+                ws.dcur.copy_from_slice(&dc);
+                device_layers = true;
+            }
+        }
+        if !device_layers {
+            for l in (0..cfg.n_layers).rev() {
+                layer_backward_batch(cfg, l, p, g, ws, batch, t);
+            }
         }
         let t_layers = t_l0.elapsed();
         let t_e0 = std::time::Instant::now();

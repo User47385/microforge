@@ -237,8 +237,10 @@ pub fn train(opts: &LmTrainOptions) -> Result<()> {
         opt.lr = cosine_lr(opts.lr, step, opts.warmup, start_step + opts.steps);
         let to = std::time::Instant::now();
         let norm = if resident {
+            let tg = std::time::Instant::now();
             let host_norm = crate::optim::global_norm_skip(&net.grads, &resident_ranges);
             let dev_norm = crate::gpu::hip::resident_grad_norm();
+            let gnorm_t = tg.elapsed();
             let total = ((host_norm as f64).powi(2) + (dev_norm as f64).powi(2)).sqrt() as f32;
             let clip = if total > opts.grad_clip && total > 0.0 {
                 opts.grad_clip / total
@@ -246,7 +248,10 @@ pub fn train(opts: &LmTrainOptions) -> Result<()> {
                 1.0
             };
             let (b1, b2) = opt.betas();
+            let th = std::time::Instant::now();
             opt.step_masked(&mut net.params, &net.grads, inv * clip, &resident_ranges)?;
+            let host_opt = th.elapsed();
+            let td = std::time::Instant::now();
             if !crate::gpu::hip::resident_step(
                 opt.lr,
                 opts.weight_decay,
@@ -258,6 +263,10 @@ pub fn train(opts: &LmTrainOptions) -> Result<()> {
                 inv,
             ) {
                 return Err(crate::error::Error::msg("显存常驻 AdamW 执行失败"));
+            }
+            let dev_opt = td.elapsed();
+            if std::env::var_os("MFO_TIME").is_some() {
+                eprintln!("[time] gnorm {gnorm_t:?} hostopt {host_opt:?} devopt {dev_opt:?}");
             }
             total
         } else {

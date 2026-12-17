@@ -634,12 +634,22 @@ timeout 180 ./mforge --no-admin lm-train ... --steps 1
 
 目标核算：1.7B、batch8×seq256 的 6ND 是 20.62 TFLOP/step；5000 tok/s ≈ 0.41s/step ≈ 50 TFLOPS。S4000 FP32 峰值 25T、TF32 50T，所以 **TF32 路线物理上到不了 5000**，必须上 **BF16（100T）**，并让优化器/attention 不再拖后腿。
 
-新增两个 opt-in 开关（默认关闭，出现异常可随时回退到已验证的 808 tok/s 路径）：
+以下优化现在默认生效（`MFO_MUSA_BF16=0` 可回退 FP32/TF32）：
 
-- `MFO_MUSA_BF16=1`：常驻权重保留 BF16 副本；`gemm_dev3_async` 的 A 按需转 BF16，权重 B 直接用 BF16 副本，走 `mublasGemmEx`（A/B=BF16、C=f32、`MUBLAS_COMPUTE_32F`）；dW 的两个激活也转 BF16。BF16 GEMM 失败/不可用自动回退 FP32/TF32。BF16 权重由 AdamW kernel 在更新时同步写回（`k_adamw_bf16` / 多任务版）。
-- `MFO_FUSE_ADAM=1`：把 225 个张量的 AdamW 合并成一个 `k_adamw_bf16_multi` 多任务 kernel（按 262144 元素切 task，设备任务表），`g` 的平方和也合并成一次 `k_sumsq_multi`，不再每张量 launch。
+- **BF16 GEMM**（默认为 ≥100M 参数的 m_bf16 模型开启）：常驻权重保留 BF16 副本；激活按需转 BF16；FFN/attention 投影走 `mublasGemmEx`（A/B=BF16、C=f32、compute=32F）；dW 的两个激活也转 BF16；AdamW 在更新权重时同步写回 BF16 副本（`k_adamw_bf16` / 多任务版）。失败自动回退 FP32/TF32。
+- **设备侧反向**：层间 `dcur` 留在显存，新增设备 RMSNorm 反向/残差 kernel，FFN/attention `xmid`/`xin` 前向缓存；每层不再做 `up/down`、宿主 RMSNorm、宿主残差和 sync，最后只下载一次 dcur。`resident-check` 与参考完全一致。
+- **宿主 embedding 优化**：`global_norm_skip` 与 `step_masked` 对非常驻 embedding 做多线程；宿主 AdamW 从 55ms 降到约 4.5ms。
+- **梯度范数**：`MFO_SUMSQ_BLOCKS`（默认 256）控制每张量 sumsq block 数，减少原子累加竞争；1.7B 的 gnorm 从约 93ms 降到约 50ms。
+- `MFO_FUSE_ADAM=1`（多任务 AdamW）保留为实验项：实测比逐张量路径慢且 gnorm 有浮点求和差异，不推荐。
+- `MFO_GEMM_BENCH=1 ./mforge musa-check` 可测 GEMM 微基准：S4000 上 2048×5632×2048 **TF32 30.7 TFLOPS / BF16 57.2 TFLOPS**（峰值 50/100）。
+- `MFO_LAYER_TIME=1` 打印 l0/l31 的层内上传/GEMM/同步/下载/RMSNorm 分段。
 
-已知限制（等真卡验证时优先看）：
-- 这轮只把 **FFN/attention 投影 GEMM** 搬上 BF16；**batched attention 仍是 f32/TF32**，这是 5000 的最大剩余瓶颈（当前约 21ms/层反向 + 前向）。下一步应是 BF16 batched attention 或 FlashAttention 式分块融合。
-- 本轮没有真卡，BF16/融合 kernel **未做数值和性能实测**；首次上卡建议先分别跑 `MFO_MUSA_BF16=1`（不融合）和 `MFO_FUSE_ADAM=1`（不 BF16），再一起开。
-- 默认不开启时行为与已验证的 808 tok/s 版本一致。
+### 实测（1.7B，S4000，batch8×seq256，5 步，`MFO_NO_CKPT=1`）
+默认配置：**1410 tok/s 平均**（稳态约 1470），`fwd≈0.54s / bwd≈0.70s / opt≈0.152s`。对比优化前同机基线 988 tok/s。BF16 自身在该机约为 TF32 的 1.86×（GEMM 微基准），但在总时间里只占一小部分。
+
+### 5000 的差距与下一步
+5000 tok/s 需要约 50 TFLOPS 有效算力（6ND），而目前整体约 14 TFLOPS。剩余非 GEMM 开销仍远大于 GEMM 本身，按当前实测：
+- **FWD 0.54s**：每层仍有宿主 residual/上传/下载和 host sync；需做**整段 device forward**。
+- **BWD 0.70s**：attention batched 仍是 f32/TF32 且每层约 7.3ms 的 host 侧 batched 调用开销；需 **FlashAttention 式融合或 BF16 batched Ex**。
+- **OPT 0.152s**：gnorm≈50ms、设备 AdamW≈97ms、宿主 embedding≈4.5ms；需要更快的规约/融合更新。
+- 三条都压到接近 GEMM 下限后，才可能接近 5000；当前离目标仍有约 3.5× 差距。
