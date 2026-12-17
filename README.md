@@ -645,7 +645,7 @@ timeout 180 ./mforge --no-admin lm-train ... --steps 1
 - `MFO_LAYER_TIME=1` 打印 l0/l31 的层内上传/GEMM/同步/下载/RMSNorm 分段。
 
 ### 实测（1.7B，S4000，batch8×seq256，5 步，`MFO_NO_CKPT=1`）
-默认配置：**1410 tok/s 平均**（稳态约 1470），`fwd≈0.54s / bwd≈0.70s / opt≈0.152s`。对比优化前同机基线 988 tok/s。BF16 自身在该机约为 TF32 的 1.86×（GEMM 微基准），但在总时间里只占一小部分。
+默认配置（BF16 + 设备前向 + 设备反向 + 并行宿主优化 + sumsq 256）：**1693 tok/s 平均**（稳态约 1770），`fwd≈0.30s / bwd≈0.70s / opt≈0.152s`。对比优化前同机基线 988 tok/s（+71%）。`MFO_DEV_FWD=0` 可回退宿主前向，`MFO_MUSA_BF16=0` 回退 FP32/TF32。
 
 ### 5000 的差距与下一步
 5000 tok/s 需要约 50 TFLOPS 有效算力（6ND），而目前整体约 14 TFLOPS。剩余非 GEMM 开销仍远大于 GEMM 本身，按当前实测：

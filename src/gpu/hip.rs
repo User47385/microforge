@@ -3788,6 +3788,24 @@ pub(crate) fn attention_backward_resident(
 ///
 /// Runs the same batch twice: once through the non-resident HIP path and once
 /// through the device-resident path, then compares loss and post-AdamW params.
+/// Fully device-resident forward across all layers (currently MUSA only).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forward_layers_device(
+    cfg: &crate::transformer::TransformerConfig,
+    p: &[f32],
+    x0: &[f32],
+    cos: &[f32],
+    sin: &[f32],
+    n: usize,
+    b: usize,
+    t: usize,
+) -> Option<Vec<f32>> {
+    if crate::gpu::backend::vendor() == crate::gpu::backend::Vendor::Musa {
+        return crate::gpu::musa_resident::forward_layers_device(cfg, p, x0, cos, sin, n, b, t);
+    }
+    None
+}
+
 /// Fully device-resident backward across all layers (currently MUSA only).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn backward_layers_device(

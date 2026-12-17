@@ -2123,6 +2123,8 @@ struct Workspace {
     /// Attention scratch: `B * cap` forward score rows, then `B * 2*cap`
     /// backward (probs, dp) rows.
     attn_scr: Vec<f32>,
+    /// True when the last forward ran fully on device (MUSA).
+    device_forward: bool,
 }
 
 impl Workspace {
@@ -2481,7 +2483,59 @@ impl Transformer {
         self.ws.kv_len = 0;
         let t0 = std::time::Instant::now();
         let skip_logits = crate::gpu::hip::resident_ready() && !self.cfg.tie_embeddings;
-        forward_batch(&self.cfg, &self.params, &mut self.ws, tokens, batch, seq, 0, skip_logits)?;
+        let mut device_forward = false;
+        #[cfg(feature = "gpu")]
+        if skip_logits && std::env::var("MFO_DEV_FWD").ok().as_deref() != Some("0") {
+            let d = self.cfg.d_model;
+            let n = batch * seq;
+            let half = (d / self.cfg.n_heads) / 2;
+            // RoPE tables + token embedding rows (same as forward_batch).
+            if !self.ws.rope_cos_tab.is_empty() {
+                for row in 0..seq {
+                    let src = row * half;
+                    self.ws.cos[row * half..(row + 1) * half]
+                        .copy_from_slice(&self.ws.rope_cos_tab[src..src + half]);
+                    self.ws.sin[row * half..(row + 1) * half]
+                        .copy_from_slice(&self.ws.rope_sin_tab[src..src + half]);
+                }
+            } else {
+                for row in 0..seq {
+                    let pos = row as f64;
+                    for i in 0..half {
+                        let ang = pos * self.ws.freq[i];
+                        self.ws.cos[row * half + i] = ang.cos() as f32;
+                        self.ws.sin[row * half + i] = ang.sin() as f32;
+                    }
+                }
+            }
+            {
+                let xs = &mut self.ws.xs[..n * d];
+                let params = &self.params;
+                for row in 0..n {
+                    let tok = tokens[row] as usize;
+                    xs[row * d..(row + 1) * d].copy_from_slice(&params[tok * d..(tok + 1) * d]);
+                }
+            }
+            if let Some(xf) = crate::gpu::hip::forward_layers_device(
+                &self.cfg,
+                &self.params,
+                &self.ws.xs[..n * d],
+                &self.ws.cos,
+                &self.ws.sin,
+                n,
+                batch,
+                seq,
+            ) {
+                let off = self.cfg.n_layers * n * d;
+                self.ws.xs[off..off + n * d].copy_from_slice(&xf);
+                self.ws.kv_len = seq;
+                device_forward = true;
+            }
+        }
+        if !device_forward {
+            forward_batch(&self.cfg, &self.params, &mut self.ws, tokens, batch, seq, 0, skip_logits)?;
+        }
+        self.ws.device_forward = device_forward;
         let tf = t0.elapsed();
         let t1 = std::time::Instant::now();
         let r = self.backward_batch(tokens, targets, batch, seq);
@@ -3125,6 +3179,11 @@ impl Transformer {
             }
         }
         if !device_layers {
+            if ws.device_forward {
+                return Err(Error::msg(
+                    "设备前向已执行但设备反向失败（不能回退宿主激活）",
+                ));
+            }
             for l in (0..cfg.n_layers).rev() {
                 layer_backward_batch(cfg, l, p, g, ws, batch, t);
             }

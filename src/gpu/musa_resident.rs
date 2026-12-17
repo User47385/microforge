@@ -4498,6 +4498,162 @@ pub(crate) fn attention_backward_resident(
 }
 
 
+
+/// Fully device-resident forward for all layers (MUSA).
+///
+/// The token-embedding output / RoPE tables are prepared on the host; layer
+/// inputs, attention outputs, FFN inputs and caches stay in VRAM and only the
+/// final layer output is downloaded.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forward_layers_device(
+    cfg: &crate::transformer::TransformerConfig,
+    p: &[f32],
+    x0: &[f32],
+    cos: &[f32],
+    sin: &[f32],
+    n: usize,
+    b: usize,
+    t: usize,
+) -> Option<Vec<f32>> {
+    if !resident_ready() || !enabled() || t == 0 || t > cfg.max_seq {
+        return None;
+    }
+    let d = cfg.d_model;
+    let f = cfg.d_ff;
+    let nh = cfg.n_heads;
+    let hd = d / nh;
+    let layers = cfg.n_layers;
+    let specs = crate::transformer::tensor_specs(cfg);
+    let mut offs: HashMap<String, usize> = HashMap::new();
+    for s in &specs {
+        offs.insert(s.name.clone(), s.offset);
+    }
+    let off = |name: &str| -> Option<usize> { offs.get(name).copied() };
+    let r = with_ctx(|c| -> Result<Vec<f32>> {
+        unsafe {
+            c.ensure_ffn(layers, n, d, f)?;
+            c.ensure_attn(layers, b, t, t, d, nh, hd)?;
+            let ffn = ffn_cache().lock().unwrap();
+            let fc = ffn.as_ref().ok_or_else(|| Error::msg("FFN cache 未初始化"))?;
+            let attn = attn_cache().lock().unwrap();
+            let ac = attn.as_ref().ok_or_else(|| Error::msg("attention cache 未初始化"))?;
+            let xfinal = c.buffer(n * d * 4)?;
+            let normbuf = c.buffer(d * 4)?;
+            let cosb = c.buffer(t * (hd / 2) * 4)?;
+            let sinb = c.buffer(t * (hd / 2) * 4)?;
+            let res = (|| -> Result<Vec<f32>> {
+                c.up(cosb, cos)?;
+                c.up(sinb, sin)?;
+                c.up(ac.layers[0].xin, x0)?;
+                for l in 0..layers {
+                    let al = &ac.layers[l];
+                    let fl = &fc.layers[l];
+                    let base = |name: &str| -> Result<usize> {
+                        off(&format!("blk.{l}.{name}"))
+                            .ok_or_else(|| Error::msg(format!("找不到张量 blk.{l}.{name}")))
+                    };
+                    let wqo = base("attn_q.weight")?;
+                    let wko = base("attn_k.weight")?;
+                    let wvo = base("attn_v.weight")?;
+                    let woo = base("attn_output.weight")?;
+                    let n1o = base("attn_norm.weight")?;
+                    let w1o = base("ffn_gate.weight")?;
+                    let w3o = base("ffn_up.weight")?;
+                    let w2o = base("ffn_down.weight")?;
+                    let n2o = base("ffn_norm.weight")?;
+                    let (Some(qd), Some(kd), Some(vd), Some(od)) = (
+                        resident_weight_ptr(&p[wqo..wqo + d * d]),
+                        resident_weight_ptr(&p[wko..wko + d * d]),
+                        resident_weight_ptr(&p[wvo..wvo + d * d]),
+                        resident_weight_ptr(&p[woo..woo + d * d]),
+                    ) else { return Err(Error::msg("attention 权重未常驻")) };
+                    let (Some(w1d), Some(w3d), Some(w2d)) = (
+                        resident_weight_ptr(&p[w1o..w1o + f * d]),
+                        resident_weight_ptr(&p[w3o..w3o + f * d]),
+                        resident_weight_ptr(&p[w2o..w2o + d * f]),
+                    ) else { return Err(Error::msg("FFN 权重未常驻")) };
+                    // ---------- attention ----------
+                    let xin = al.xin;
+                    c.up(normbuf, &p[n1o..n1o + d])?;
+                    let (mut rows, mut dd, mut eps, mut pad) = (n as i32, d as i32, 1e-5f32, 0i32);
+                    let mut xp = xin; let mut gp = normbuf; let mut op = al.xn1;
+                    let mut args: [*mut c_void; 7] = [
+                        &mut xp as *mut *mut c_void as *mut c_void,
+                        &mut gp as *mut *mut c_void as *mut c_void,
+                        &mut op as *mut *mut c_void as *mut c_void,
+                        &mut rows as *mut i32 as *mut c_void,
+                        &mut dd as *mut i32 as *mut c_void,
+                        &mut eps as *mut f32 as *mut c_void,
+                        &mut pad as *mut i32 as *mut c_void,
+                    ];
+                    c.launch_raw("rmsnorm_fwd_k", &mut args, n as u32, 128)?;
+                    c.gemm_dev3_async("gemm_nt", n, d, d, al.xn1, qd, al.q, false)?;
+                    c.gemm_dev3_async("gemm_nt", n, d, d, al.xn1, kd, al.kv_k, false)?;
+                    c.gemm_dev3_async("gemm_nt", n, d, d, al.xn1, vd, al.kv_v, false)?;
+                    c.rope_dev(al.q, al.kv_k, cosb, sinb, n, t, nh, hd / 2, d, false)?;
+                    let scale = 1.0f32 / (hd as f32).sqrt();
+                    if ac.batched {
+                        c.attn_fwd_batched(
+                            al.q, al.kv_k, al.kv_v, al.ctx, al.p, ac.probs,
+                            b, t, d, nh, hd, scale,
+                        )?;
+                    } else {
+                        c.attn_fwd_dev(
+                            al.q, al.kv_k, al.kv_v, al.ctx, b, t, t, d, nh, hd, scale,
+                        )?;
+                    }
+                    let xmid = fl.xmid;
+                    c.dev_copy(xmid, xin, n * d)?;
+                    c.gemm_dev3_async("gemm_nt", n, d, d, al.ctx, od, xmid, true)?;
+                    // ---------- FFN ----------
+                    c.up(normbuf, &p[n2o..n2o + d])?;
+                    let mut xp2 = xmid; let mut gp2 = normbuf; let mut op2 = fl.xn2;
+                    let mut args2: [*mut c_void; 7] = [
+                        &mut xp2 as *mut *mut c_void as *mut c_void,
+                        &mut gp2 as *mut *mut c_void as *mut c_void,
+                        &mut op2 as *mut *mut c_void as *mut c_void,
+                        &mut rows as *mut i32 as *mut c_void,
+                        &mut dd as *mut i32 as *mut c_void,
+                        &mut eps as *mut f32 as *mut c_void,
+                        &mut pad as *mut i32 as *mut c_void,
+                    ];
+                    c.launch_raw("rmsnorm_fwd_k", &mut args2, n as u32, 128)?;
+                    c.gemm_dev3_async("gemm_nt", n, f, d, fl.xn2, w1d, fl.gate, false)?;
+                    c.gemm_dev3_async("gemm_nt", n, f, d, fl.xn2, w3d, fl.up, false)?;
+                    let total = n * f;
+                    let mut gtp = fl.gate; let mut upp = fl.up; let mut hp = fl.h;
+                    let mut nn = total as i64;
+                    let mut sargs: [*mut c_void; 4] = [
+                        &mut gtp as *mut *mut c_void as *mut c_void,
+                        &mut upp as *mut *mut c_void as *mut c_void,
+                        &mut hp as *mut *mut c_void as *mut c_void,
+                        &mut nn as *mut i64 as *mut c_void,
+                    ];
+                    c.launch_raw("silu_mul_k", &mut sargs, ((total as u64 + 255) / 256).min(4096) as u32, 256)?;
+                    let next = if l + 1 < layers { ac.layers[l + 1].xin } else { xfinal };
+                    c.dev_copy(next, xmid, n * d)?;
+                    c.gemm_dev3_async("gemm_nt", n, d, f, fl.h, w2d, next, true)?;
+                }
+                c.sync()?;
+                let mut out = vec![0.0f32; n * d];
+                c.down(xfinal, &mut out)?;
+                Ok(out)
+            })();
+            let _ = (c.release(xfinal, n * d * 4), c.release(normbuf, d * 4));
+            let _ = (c.release(cosb, t * (hd / 2) * 4), c.release(sinb, t * (hd / 2) * 4));
+            res
+        }
+    });
+    match r {
+        Some(Ok(v)) => Some(v),
+        Some(Err(e)) => {
+            eprintln!("device 前向循环失败: {e}");
+            None
+        }
+        None => None,
+    }
+}
+
 /// Fully device-resident backward for all layers (MUSA).
 ///
 /// `x_in`/`xmid` are cached by the forward pass; dcur stays on the device
