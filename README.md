@@ -648,6 +648,25 @@ CUDA/HIP 的 BF16 GEMM/attention 需要接 `cublasGemmEx`/`cublasGemmStridedBatc
 
 `MFO_DEV_LAYERS=0` 可在三个后端上强制回退旧的逐层宿主路径；`MFO_DEV_FWD=0` 只回退前向。
 
+### CUDA 实机验证（RTX 3080 Ti 12GB，CUDA 12.2，2026-12-19）
+
+- 实例只有 NVIDIA 驱动（535.104.05，CUDA 12.2），没有 CUDA Toolkit；用 pip 安装
+  `nvidia-cuda-nvrtc-cu12==12.2.140`、`nvidia-cublas-cu12==12.2.5.6`、
+  `nvidia-cuda-runtime-cu12==12.2.140`，并设置：
+  `MFO_CUDA_LIB_DIR=<nvidia/cublas/lib>`、`MFO_CUDA_INCLUDE=<nvidia/cuda_runtime/include>`、
+  `MFO_NVRTC_LIB=<nvidia/cuda_nvrtc/lib/libnvrtc.so.12>`、`LD_LIBRARY_PATH` 包含
+  cublas/nvrtc 目录。CUDA 12.9 的 pip 库配 535 驱动会 segfault，必须 12.2。
+- `cuda-check` 全部通过（GEMM/attention/CE/AdamW/weight-cache）。
+- `resident-check`：`MFO_DEV_LAYERS=0` 与 `1` 都 rc=0；loss/gnorm 8.918334/6.5229，
+  dparam 分别为 2.98e-8 / 3.73e-9。
+- 小模型（d256, heads8, layers4, ff1024, seq128, batch8, workers=1）3 步：
+  loss 序列 `9.540284 → 9.559155 → 9.436756` 在 `MFO_DEV_LAYERS=0/1` 下完全相同；
+  gnorm 第 3 位小数有差（26.9161 vs 26.9708，来自 `k_sumsq` 原子累加顺序）。
+  设备层路径约快 15%（230ms vs 267ms 总时间）。
+- 12GB 显存无法跑 1.7B 常驻训练；下一步是在 3080 Ti 上做 BF16 GEMM/packed attention
+  的 CUDA 移植与小规模验证（1.7B 需 ≥24/40GB 卡）。
+- HIP/ROCm 尚未在 AMD 实卡验证。
+
 ## 冲 5000 tok/s：BF16 GEMM + 融合 AdamW（S4000）
 
 目标核算：1.7B、batch8×seq256 的 6ND 是 20.62 TFLOP/step；5000 tok/s ≈ 0.41s/step ≈ 50 TFLOPS。S4000 FP32 峰值 25T、TF32 50T，所以 **TF32 路线物理上到不了 5000**，必须上 **BF16（100T）**，并让优化器/attention 不再拖后腿。
