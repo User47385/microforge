@@ -29,3 +29,25 @@ Status (validated on a real S4000, MUSA 5.2.0):
   for a competitive self-developed GEMM is **SQMMA/TME** (shared-memory tiles +
   async barrier) or **mutlass**; `mutlass` is not installed on the instance.
 - Not wired into `musa_resident.rs`; the shipping muBLAS backend is unaffected.
+
+## MUTLASS and WMMA benchmark results on this S4000
+
+All runs: 2048x5632x2048, BF16 A/B, f32 C/D, MUSA 5.2.0, `--offload-arch=mp_22`.
+
+| Kernel | Build | TFLOPS |
+|---|---|---:|
+| muBLAS `mublasGemmEx` BF16 | production | **57.2** |
+| MUTLASS `collective_builder`, tile 128x128x32 | `-O3` | 22.75 |
+| MUTLASS `collective_builder`, tile 128x128x32 | **`-Od3`** | **32.48** |
+| MUTLASS `collective_builder`, tile 256x128x32 | `-O3` | 20.7 |
+| MUTLASS `collective_builder`, tile 256x256x64 | `-O3` | 17.5 |
+| MUTLASS `collective_builder`, FP16 | `-O3` | 20.7 |
+| self-written WMMA (global loads, 1 warp/block) | `-O3` | 5.77 |
+
+- The MUTLASS CMake build uses `-Od3`; without it the MUTLASS kernel loses
+  ~30%. Even with `-Od3` the tested MUTLASS configuration is still below muBLAS.
+- WMMA shared-memory staging was invalid on this SDK; multi-warp blocks only
+  produced warp-0 tiles. The global-load WMMA path is memory-bound at 5.77T.
+- Conclusion: muBLAS remains the fastest BF16 GEMM on this S4000 stack.
+  Beating 57T would require deeper MUTLASS/TCE tuning with a different
+  architecture/threadblock/collective configuration, which was not found.
