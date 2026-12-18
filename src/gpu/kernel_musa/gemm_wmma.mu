@@ -5,9 +5,12 @@
 //   B: row-major BF16 N x K
 //   C: row-major F32   M x N
 //
-// Block tile: BM=128, BN=256, BK=32, 512 threads (16 warps).
-// Warp tile:  32 x 64  (2 x 4 WMMA 16x16x16 accumulators), 8 accumulators/warp.
-// A/B tiles are staged in shared memory so each K tile is reused by all warps.
+// Current baseline: one warp per 16x16x16 output tile, one warp per block
+// (block=32, grid=tiles_m*tiles_n).  On the S4000 SDK this is the only WMMA
+// block mapping that produced all tiles correctly; a 256-thread block only
+// wrote warp-0 tiles.  The WMMA path loads directly from global memory and is
+// therefore memory-bound (~5.8 TFLOPS), far below muBLAS (57 TFLOPS).
+// High-performance self-developed GEMM must use SQMMA/TME or mutlass.
 //
 // This file is intentionally standalone: compile it with the MUSA compiler and
 // link against the MUSA runtime.  It is not yet wired into the Rust resident
@@ -44,71 +47,24 @@ extern "C" __global__ void gemm_bf16_wmma(
     float* __restrict__ C,
     int M, int N, int K)
 {
-    __shared__ __align__(128) __mt_bfloat16 sA[BM * BK];
-    __shared__ __align__(128) __mt_bfloat16 sB[BN * BK];
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int tiles_n = (N + 15) / 16;
+    const int tm = warp / tiles_n;
+    const int tn = warp - tm * tiles_n;
+    if (tm * 16 >= M || tn * 16 >= N) return;
 
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int wm = warp >> 2;       // 0..3  -> 32 rows each
-    const int wn = warp & 3;        // 0..3  -> 64 cols each
-    const int m0 = blockIdx.y * BM;
-    const int n0 = blockIdx.x * BN;
-
-    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][4];
-    for (int mi = 0; mi < 2; ++mi)
-        for (int ni = 0; ni < 4; ++ni)
-            wmma::fill_fragment(acc[mi][ni], 0.0f);
-
-    for (int k0 = 0; k0 < K; k0 += BK) {
-        // Stage A tile [BM, BK] (row-major) and B tile [BN, BK] (row-major).
-        for (int idx = tid; idx < BM * BK; idx += blockDim.x) {
-            const int r = idx / BK;
-            const int c = idx % BK;
-            const int gr = m0 + r;
-            const int gc = k0 + c;
-            sA[idx] = (gr < M && gc < K)
-                        ? A[(size_t)gr * K + gc]
-                        : __float2bfloat16(0.0f);
-        }
-        for (int idx = tid; idx < BN * BK; idx += blockDim.x) {
-            const int r = idx / BK;
-            const int c = idx % BK;
-            const int gr = n0 + r;
-            const int gc = k0 + c;
-            sB[idx] = (gr < N && gc < K)
-                        ? B[(size_t)gr * K + gc]
-                        : __float2bfloat16(0.0f);
-        }
-        __syncthreads();
-
-        for (int kk = 0; kk < BK; kk += 16) {
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, __mt_bfloat16, wmma::row_major> a[2];
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __mt_bfloat16, wmma::col_major> b[4];
-            for (int mi = 0; mi < 2; ++mi) {
-                const __mt_bfloat16* pa = sA + (wm * 32 + mi * 16) * BK + kk;
-                wmma::load_matrix_sync(a[mi], pa, BK);
-            }
-            for (int ni = 0; ni < 4; ++ni) {
-                const __mt_bfloat16* pb = sB + (wn * 64 + ni * 16) * BK + kk;
-                wmma::load_matrix_sync(b[ni], pb, BK);
-            }
-            for (int mi = 0; mi < 2; ++mi)
-                for (int ni = 0; ni < 4; ++ni)
-                    wmma::mma_sync(acc[mi][ni], a[mi], b[ni], acc[mi][ni], false);
-        }
-        __syncthreads();
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __mt_bfloat16, wmma::row_major> a;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, __mt_bfloat16, wmma::col_major> b;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> c;
+    wmma::fill_fragment(c, 0.0f);
+    for (int k0 = 0; k0 < K; k0 += 16) {
+        const __mt_bfloat16* pa = A + (size_t)(tm * 16) * K + k0;
+        const __mt_bfloat16* pb = B + (size_t)(tn * 16) * K + k0;
+        wmma::load_matrix_sync(a, pa, K);
+        wmma::load_matrix_sync(b, pb, K);
+        wmma::mma_sync(c, a, b, c, false);
     }
-
-    for (int mi = 0; mi < 2; ++mi) {
-        for (int ni = 0; ni < 4; ++ni) {
-            const int row = m0 + wm * 32 + mi * 16;
-            const int col = n0 + wn * 64 + ni * 16;
-            if (row + 16 <= M && col + 16 <= N) {
-                wmma::store_matrix_sync(C + (size_t)row * N + col,
-                                        acc[mi][ni], N, wmma::mem_row_major);
-            }
-        }
-    }
+    wmma::store_matrix_sync(C + (size_t)(tm * 16) * N + tn * 16, c, N, wmma::mem_row_major);
 }
 
 static unsigned short f32_to_bf16(float f) {
@@ -153,8 +109,11 @@ static int run_case(int M, int N, int K, bool check) {
     musaMemcpy(dB, hB.data(), bn * 2, musaMemcpyHostToDevice);
     musaMemset(dC, 0, cn * 4);
 
-    dim3 grid((N + BN - 1) / BN, (M + BM - 1) / BM);
-    dim3 block(512);
+    const int tiles_n = (N + 15) / 16;
+    const int tiles_m = (M + 15) / 16;
+    const int total_warps = tiles_m * tiles_n;
+    dim3 grid(total_warps);
+    dim3 block(32);
     gemm_bf16_wmma<<<grid, block>>>((const __mt_bfloat16*)dA, (const __mt_bfloat16*)dB,
                                     (float*)dC, M, N, K);
     if (musaDeviceSynchronize() != musaSuccess) {
@@ -173,6 +132,7 @@ static int run_case(int M, int N, int K, bool check) {
                            (double)bf16_to_f32(hB[(size_t)n * K + k]);
                 double err = std::fabs(ref - (double)hC[(size_t)m * N + n]);
                 if (err > max_err) max_err = err;
+
             }
         }
         std::printf("check %dx%dx%d: max_abs_err=%.6g\n", M, N, K, max_err);

@@ -16,7 +16,16 @@ LD_LIBRARY_PATH=/usr/local/musa/lib:/usr/lib/x86_64-linux-gnu /tmp/gemm_wmma
 It checks correctness on 128×256×64 and benchmarks 2048×5632×2048, the same
 shape where muBLAS BF16 measured 57.2 TFLOPS.
 
-Status: written and committed without a live S4000 (all instances went offline
-when the balance ran out). It is not wired into `musa_resident.rs` yet, so the
-shipping backend is unaffected. Before replacing muBLAS, verify both the
-correctness check and the TFLOPS number on a real S4000.
+Status (validated on a real S4000, MUSA 5.2.0):
+
+- The compiler flag is `--offload-arch=mp_22` (not `-arch`).
+- WMMA `load_matrix_sync` reads global memory; using shared memory with WMMA
+  produced wrong results. Shared-memory tiling must use SQMMA/TME.
+- With one warp per 16x16 tile and one warp per block (`block=32`), the
+  correctness check passed (max_abs_err=0) and the kernel reached **5.77 TFLOPS**
+  on 2048x5632x2048. A 256-thread block only produced warp-0 tiles correctly,
+  so multiple warps/block are not usable with this WMMA path as-is.
+- 5.77T is far below muBLAS BF16 (57.2T) and cannot replace it. The next step
+  for a competitive self-developed GEMM is **SQMMA/TME** (shared-memory tiles +
+  async barrier) or **mutlass**; `mutlass` is not installed on the instance.
+- Not wired into `musa_resident.rs`; the shipping muBLAS backend is unaffected.
