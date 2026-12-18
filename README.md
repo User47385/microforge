@@ -630,6 +630,24 @@ timeout 180 ./mforge --no-admin lm-train ... --steps 1
 - IQ 系列使用 llama.cpp 的 codebook 和 block 布局，但量化器是简化的最近邻搜索（不是 llama.cpp 的优化搜索），文件可被 llama.cpp 读取，质量略低于官方量化。IQ 预设的 `token_embd.weight` / `output.weight` 固定为 Q6_K。
 - 注意：llama.cpp 没有 `IQ2_X` 类型；`--quant IQ2_X` 会按 `IQ2_XS` 导出并提示。
 
+## CUDA / ROCm 移植状态
+
+MUSA 上的优化按后端拆分：
+
+| 优化 | MUSA | CUDA | ROCm/HIP |
+|---|---|---|---|
+| 设备前向/反向（层间 `dcur`、caches、设备 RMSNorm 反向） | 已启用 | 已移植，未上卡验证 | 已移植，未上卡验证 |
+| 向量化 BF16 AdamW、sumsq cap=256 | 已启用 | 已移植，未上卡验证 | 已移植，未上卡验证 |
+| 宿主 embedding 并行 | 已启用 | 已共享（optim.rs） | 已共享（optim.rs） |
+| BF16 GEMM | 已启用 | 待移植（cuBLAS Ex） | 待移植（hipBLAS Ex） |
+| BF16 packed attention + 转换缓存 | 已启用 | 待移植 | 待移植 |
+
+CUDA/HIP 的 BF16 GEMM/attention 需要接 `cublasGemmEx`/`cublasGemmStridedBatchedEx` 和
+`hipblasGemmEx`/`hipblasGemmStridedBatchedEx`（以及新的 BF16 权重副本、AdamW 写回 wb），
+在没有 NVIDIA/AMD 卡的情况下无法验证符号和数值，因此没有改默认路径。
+
+`MFO_DEV_LAYERS=0` 可在三个后端上强制回退旧的逐层宿主路径；`MFO_DEV_FWD=0` 只回退前向。
+
 ## 冲 5000 tok/s：BF16 GEMM + 融合 AdamW（S4000）
 
 目标核算：1.7B、batch8×seq256 的 6ND 是 20.62 TFLOP/step；5000 tok/s ≈ 0.41s/step ≈ 50 TFLOPS。S4000 FP32 峰值 25T、TF32 50T，所以 **TF32 路线物理上到不了 5000**，必须上 **BF16（100T）**，并让优化器/attention 不再拖后腿。
