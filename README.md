@@ -648,8 +648,8 @@ timeout 180 ./mforge --no-admin lm-train ... --steps 1
 默认配置（BF16 + BF16 attention + 设备前向 + 设备反向 + 并行宿主 + sumsq 256 + BF16 激活转换缓存）：**2100 tok/s 平均**（稳态约 2225），`fwd≈0.241s / bwd≈0.564s / opt≈0.114s`（gnorm≈50ms、hostopt≈4.5ms、devopt≈60ms）。对比本轮起点同机基线 988 tok/s（**+112%**）。`MFO_ATTN_BF16=0` 可关闭 BF16 attention，`MFO_DEV_FWD=0` 回退宿主前向，`MFO_MUSA_BF16=0` 回退 FP32/TF32。
 
 ### 5000 的差距与下一步
-5000 tok/s 需要约 50 TFLOPS 有效算力（6ND），而目前整体约 14 TFLOPS。剩余非 GEMM 开销仍远大于 GEMM 本身，按当前实测：
-- **FWD 0.54s**：每层仍有宿主 residual/上传/下载和 host sync；需做**整段 device forward**。
-- **BWD 0.70s**：attention batched 仍是 f32/TF32 且每层约 7.3ms 的 host 侧 batched 调用开销；需 **FlashAttention 式融合或 BF16 batched Ex**。
-- **OPT 0.152s**：gnorm≈50ms、设备 AdamW≈97ms、宿主 embedding≈4.5ms；需要更快的规约/融合更新。
-- 三条都压到接近 GEMM 下限后，才可能接近 5000；当前离目标仍有约 3.5× 差距。
+5000 tok/s 需要约 **50 TFLOPS 有效算力**（6ND），而当前 2100 tok/s 整体约 **23 TFLOPS**。实测 GEMM 峰值 BF16 **57.2T**（muBLAS）、FP16 仅快 4–5%；即使 GEMM 全程满速，20.6T/57T≈0.36s/step，目标 0.41s 只剩约 0.05s 给全部非 GEMM 工作。当前实测：
+- **FWD 0.241s**：attention≈3.3ms/层、FFN≈3.8ms/层；GEMM 下限约 0.12s。
+- **BWD 0.564s**：attention≈8.2ms/层、FFN≈8.15ms/层；GEMM 下限约 0.24s；剩余主要是逐层 launch/转换/softmax/batched attention。
+- **OPT 0.114s**：gnorm≈50ms、设备 AdamW≈60ms、宿主≈4.5ms。
+- 峰值实验（S4000 48GB）：`MUBLAS_COMPUTE_32F_FAST_16BF(75)` 与 `FAST_16F(74)` 均 status 8 不支持；`MUBLAS_GEMM_ALGO=1` 更慢；独立 `mublasLtMatmul` 基准 BF16 status 8、FP16 41.3T（比 muBLAS 更慢）。**现有 muBLAS/mublasLt 栈无法提供 5000 所需吞吐；除非自研 GEMM 或降精度（FP16 累加），5000 不可达。**
