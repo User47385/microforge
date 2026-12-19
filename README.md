@@ -19,11 +19,12 @@
 支持 Linux x86-64 与 Windows x86-64，GPU 覆盖 AMD / NVIDIA / Intel / 摩尔线程 / 昇腾（按后端能力分层）。
 
 > **English abstract.** `microforge` is a dependency-free deep-learning trainer written in pure Rust
-> (`std`-only, no BLAS, no CUDA toolkit). It ships hand-written autograd, MLP and Transformer LM
+> (`std`-only, no third-party crates; vendor GPU libraries are loaded at runtime). It ships hand-written autograd, MLP and Transformer LM
 > training, a byte-level BPE data pipeline, GGUF export, a custom TCP distributed trainer, and a
-> vendor-neutral GPU backend (OpenCL for AMD/NVIDIA/Intel, dynamically loaded CUDA/MUSA/Ascend
-> kernels for MLP). It is built for the worst hardware first: runtime SIMD dispatch, fused kernels,
-> zero-copy-ish workspace reuse, and a strict accuracy contract.
+> vendor-neutral GPU backend: legacy OpenCL for AMD/NVIDIA/Intel, native resident CUDA / HIP /
+> MUSA Transformer training with hand-written driver/FFI, and Ascend MLP/OpenCL fallbacks. It is
+> built for the worst hardware first: runtime SIMD dispatch, fused kernels, zero-copy-ish workspace
+> reuse, and a strict accuracy contract.
 
 ---
 
@@ -51,10 +52,13 @@
 
 ## 新闻
 
-- **[2026.12] v1.0.0 Pre-release**：Transformer LM 训练 / 流式对话 / GGUF 导出；
-  OpenCL GEMM 与融合 kernel、GPU 权重常驻缓存、多 GEMM 批量入队；
-  CPU 线程池、寄存器外积反向、AVX2/AVX-512 运行时调度；
-  Linux / Windows 双平台极限编译产物。
+- **[2026.12] v1.0.0 Pre-release**（[GitHub Release](https://github.com/User47385/microforge/releases/tag/v1.0.0)）：
+  Transformer LM 训练 / 流式对话 / GGUF 导出；Linux x86-64（GPU / 静态 glibc / musl CPU）与
+  Windows x86-64 构建产物；CPU 线程池、寄存器外积反向、AVX2/AVX-512 运行时调度。
+- **[2026.12] MUSA S4000 实测**：1.7B（d2048/32层/ff5632，batch8×seq256）**2100 tok/s**（5 步平均，
+  同卡基线 988）；设备前/反向、BF16 线性/attention、BF16 激活缓存、向量化 AdamW、sumsq cap。
+- **[2026.12] CUDA 实测**：RTX 3080 Ti 12GB 上 `cuda-check` / `resident-check` / 小模型
+  `MFO_DEV_LAYERS=0/1` 对比通过；HIP/ROCm 第一批量已编译，尚未在 AMD 实卡验证。
 - **[2026.12] GPU 真机验证**：AMD Radeon（Rusticl）`gpu-check` 全部 PASS；
   纯 GPU 训练 loss 与 CPU 一致。
 - **[2026.12] 开源**：仓库迁移至 GitHub，MIT License。
@@ -72,8 +76,8 @@ microforge 反其道而行：
 |---|---|
 | **零依赖** | 只用 `std`：无 BLAS、无 OpenCL crate、无 autograd 库；GPU 驱动用 `dlopen`/`LoadLibrary` 手写 FFI |
 | **最差硬件优先** | 老旧 CPU、核显、无 AVX-512 的机器也能训练；所有 SIMD 路径运行时探测并自动回退 |
-| **全卡通用** | OpenCL 后端覆盖 AMD / NVIDIA / Intel；CUDA / MUSA / Ascend 后端按设备能力分层启用 |
-| **精度优先** | f32 主路径；所有优化以“不破坏数值”为前提，关键路径有逐位回归测试 |
+| **全卡通用** | OpenCL 覆盖 AMD / NVIDIA / Intel；CUDA / HIP / MUSA 走原生 resident Transformer 训练；Ascend 仍为 MLP/OpenCL 回退 |
+| **精度优先** | f32 master 与逐位回归测试；MUSA ≥100M 参数默认 BF16 线性/attention，可用 `MFO_MUSA_BF16=0` 回退；CUDA/HIP 仍为 FP32 |
 | **可部署** | 单文件 / 便携目录 / 自带 glibc 的 Linux 包，Windows 不需要 VC++ 运行库 |
 | **可理解** | 扁平的 `Vec<f32>` 参数 + 手写反向，没有魔法；一份代码同时是教学材料与训练器 |
 
@@ -87,7 +91,7 @@ microforge 反其道而行：
 | MLP | 多层全连接、MSE/交叉熵、SGD/Momentum、断点续训、微调、分布式数据并行 |
 | Transformer LM | RMSNorm + RoPE + Causal MHA + SwiGLU、KV Cache、f32 手写反向、tie embeddings、checkpoint resume |
 | 数据管线 | 字节级 BPE（流式采样训练）、MFTC u16/u32 分片、MinHash/LSH 去重、多线程预取、mmap 读取 |
-| GPU | OpenCL GEMM / SiLU / softmax / attention kernel；CUDA / MUSA / Ascend MLP kernel；运行时自动探测 |
+| GPU | OpenCL 旧路径（GEMM/SiLU/softmax/attention）；CUDA/HIP/MUSA 原生 resident Transformer（MUSA 含 BF16，CUDA/HIP 设备层已移植；CUDA 已上卡验证，HIP 仅编译）；Ascend 为 MLP/OpenCL 回退 |
 | 推理 | 单条/批量推理、数据集评估、逐 token 流式对话 |
 | 导出 | llama 架构 GGUF（F32/F16、GPT-2 BPE tokenizer） |
 | 分布式 | 自研 TCP 协议、master 独占数据集、worker 训练、断点续训 |
@@ -236,10 +240,11 @@ MFO_TIME=1 mforge --no-admin lm-train ...
 
 | 设备 | 后端 | 状态 |
 |---|---|---|
-| AMD / NVIDIA / Intel（核显与独显） | OpenCL（手写 FFI，运行时选平台/设备） | **Transformer 训练可用** |
-| NVIDIA | CUDA（运行时加载 `nvcuda.dll` / `libcuda.so`，无需 CUDA Toolkit） | MLP kernel 可用；Transformer 走 OpenCL |
-| 摩尔线程 MUSA | `libmusa.so` 动态加载 | MLP kernel 可用；Transformer 走 OpenCL |
-| 昇腾 Ascend | `libascendcl.so` + 预编译算子 | MLP kernel 可用；Transformer 走 OpenCL |
+| AMD / NVIDIA / Intel（核显与独显） | OpenCL（手写 FFI，运行时选平台/设备） | 旧通用路径；Transformer 训练可用 |
+| NVIDIA | CUDA Driver API + NVRTC + cuBLAS（`MFO_GPU_BACKEND=cuda`） | **原生 resident Transformer**；设备前/反向已移植并在 RTX 3080 Ti 小模型验证；线性/attention 仍 FP32，BF16 待移植 |
+| 摩尔线程 MUSA | MUSA Driver API + MTRTC + muBLAS（`MFO_GPU_BACKEND=musa`） | **原生 resident Transformer**；BF16 线性/attention；S4000 1.7B 实测 2100 tok/s |
+| AMD ROCm/HIP | HIP + hipBLAS（`MFO_GPU_BACKEND=hip`） | 原生 resident Transformer 第一批量已编译；**未在 AMD 实卡验证**；BF16 待移植 |
+| 昇腾 Ascend | `libascendcl.so` + 预编译算子 | MLP/OpenCL 回退；尚无原生 resident Transformer 验证 |
 | CPU | AVX2/FMA，AVX-512（自校验后启用），NEON | 全功能，默认回退路径 |
 
 ### 先自检
@@ -400,9 +405,12 @@ MFO_GPU_DEVICE=1 mforge --no-admin gpu-check
 | `src/optim.rs` | AdamW、梯度范数、AVX2 向量化更新 |
 | `src/bpe.rs` / `corpus.rs` | 字节级 BPE、语料 mmap、多线程预取 |
 | `src/llm_train.rs` | 训练/恢复/保存/生成/对话 |
-| `src/gpu/gemm.rs` | OpenCL 上下文、kernel、GEMM/attention 融合、权重缓存 |
-| `src/gpu/opencl.rs` | 平台/设备发现、ICD 候选、FFI 表 |
-| `src/gpu/driver.rs` | CUDA / MUSA / Ascend 动态加载与 MLP kernel |
+| `src/gpu/gemm.rs` | OpenCL 旧路径：上下文、kernel、GEMM/attention 融合、权重缓存 |
+| `src/gpu/opencl.rs` | OpenCL 平台/设备发现、ICD 候选、FFI 表 |
+| `src/gpu/driver.rs` | 旧版 CUDA / MUSA / Ascend 动态加载与 MLP kernel |
+| `src/gpu/musa_resident.rs` | MUSA resident Transformer 训练（驱动 API + MTRTC + muBLAS，BF16） |
+| `src/gpu/cuda_resident.rs` | CUDA resident Transformer 训练（Driver API + NVRTC + cuBLAS） |
+| `src/gpu/hip.rs` | HIP/ROCm resident Transformer 训练 + 后端分发 |
 | `src/gguf.rs` | GGUF v3 导出（llama 架构 + GPT-2 BPE） |
 | `src/priority.rs` | 实时优先级、CPU 亲和、防休眠、自动提权 |
 | `src/master.rs` / `worker.rs` | 自研 TCP 分布式训练 |
@@ -410,8 +418,10 @@ MFO_GPU_DEVICE=1 mforge --no-admin gpu-check
 ### GPU 设计
 
 - 零 crate：手写 `dlopen`/`dlsym`（Unix）与 `LoadLibrary`/`GetProcAddress`（Windows）；
-- OpenCL 程序在运行时编译 kernel 源码，自动探测平台/设备并缓存 kernel；
-- 所有权明确：上下文，程序对象，kernel，缓冲池，权重缓存均有生命周期管理；
+- OpenCL 旧路径在运行时编译 kernel，自动探测平台/设备并缓存；
+- 原生 resident 路径：CUDA（NVRTC + cuBLAS）、MUSA（MTRTC + muBLAS）、HIP（hipRTC + hipBLAS）；
+  设备前/反向、层间 `dcur`、`xin`/`xmid` 缓存与优化器状态都由各后端自管理；
+- 所有权明确：上下文、程序对象、kernel、缓冲池、权重缓存均有生命周期管理；
 - 任何 GPU 错误触发熔断，回退 CPU（纯 GPU 模式下直接报错退出）。
 
 ---
@@ -478,7 +488,7 @@ microforge/
 │   ├── corpus.rs         # 语料 mmap / 预取
 │   ├── llm_train.rs      # LM 训练 / 对话 / 生成
 │   ├── gguf.rs           # GGUF 导出
-│   ├── gpu/              # OpenCL / CUDA / MUSA / Ascend 后端
+│   ├── gpu/              # OpenCL 旧路径 + CUDA/HIP/MUSA resident 后端 + Ascend 回退
 │   ├── master.rs worker.rs protocol.rs   # 分布式
 │   ├── priority.rs       # 提权 / 亲和 / 防休眠
 │   └── menu.rs cli.rs    # 交互菜单 / 命令行
@@ -494,19 +504,27 @@ microforge/
 
 本项目处于 **Pre-release**，以下边界请在评估/生产使用前确认：
 
-- Transformer 的 GPU 路径基于 **OpenCL**；CUDA / MUSA / Ascend 当前主要覆盖 MLP kernel，
-  其 Transformer 训练需要设备侧 OpenCL 可用，否则回退 CPU；
-- 老 GCN（如 Radeon R7/R9 一代）上驱动长时间运行不稳定：程序会**自动检测并回退 CPU**
-  （如需强制启用 GPU：`MFO_GPU_FORCE=1`）；GPU attention 也建议保持关闭；
-- **GPU 看门狗**：每个 GPU 算子都有超时保护（默认 60s），驱动卡死时会打印最后一个算子并
-  以退出码 124 退出，不会无限挂起；启动时的 `gpu-check` 还会用训练形状跑一遍 GEMM。
-- **attention 自检默认跳过**（`attention_bwd` 在部分驱动/`gfx1100` 上会卡死）；
-  需要 GPU attention 时显式 `MFO_GPU_ATTN=1`，自检与训练才会启用。
-- 新 GPU/新 CPU 特性默认保守：`MFO_GPU_MULTI`、`MFO_2D`、`MFO_AVX512` 建议逐项开启验证；
-- f16/AMP kernel 已实现并参与自检，但尚未默认接入训练（精度策略仍在验证）；
-- 分布式训练目前是数据并行的最小实现，不支持张量并行 / 流水并行；
-- 未提供预训练权重；本仓库聚焦“训练器”本身；
-- 基准数据主要来自 2 核共享 FPU 的老旧笔电，用于相对比较，不代表现代云硬件绝对性能。
+- **性能目标未达成**：MUSA S4000 1.7B 当前 **2100 tok/s**（5 步平均），目标 5000 未达成；测得的
+  muBLAS BF16 峰值只有 57.2T，而 5000 需要约 50T 有效算力且几乎零非 GEMM 开销。详见下文
+  [5000 的差距](#5000-的差距与下一步)；自研 WMMA 5.77T、MUTLASS 最好 32.48T，均未超过 muBLAS。
+- **后端能力不完全对等**：MUSA 有 BF16 线性/attention；CUDA 设备前/反向已移植并在 RTX 3080 Ti
+  验证，但 BF16 GEMM/attention 与 BF16 权重写回尚未移植（当前 FP32）；ROCm/HIP 第一批量仅编译，
+  未上 AMD 卡；Ascend 仍是 MLP/OpenCL 回退。Windows 只验证交叉编译，GPU 未实机跑。
+- **显存/扩展性**：常驻路径把参数、梯度、Adam 状态和 FFN/attention 激活缓存都留在显存；1.7B
+  需约 40GB 以上，12GB 卡只能做小模型验证。没有 activation checkpointing / CPU offload / ZeRO；
+  分布式是最小数据并行，不支持张量/流水并行，且未与 GPU 常驻路径组合验证。
+- **数值/确定性**：MUSA 对 ≥100M 参数默认开启 BF16；`resident-check` 的 BF16 误差约
+  dloss 7.39e-4 / dgnorm 3.82e-3，f32 路径逐值一致。`gnorm` 的 `k_sumsq` 使用原子累加，
+  求和顺序不固定，clip 细节存在微小运行间差异。`MFO_FUSE_ADAM=1` 更慢且 gnorm 有差异，不推荐。
+- **旧 OpenCL 路径边界**：老 GCN（如 Radeon R7/R9 一代）驱动长时间运行不稳定，程序会自动
+  检测并回退 CPU（`MFO_GPU_FORCE=1` 可强制）；OpenCL attention 自检默认跳过（`MFO_GPU_ATTN=1`
+  才启用）；GPU 看门狗默认 60s，卡死时退出码 124。
+- **模型/功能范围**：只覆盖 Transformer LM（RMSNorm / RoPE / 因果 MHA / SwiGLU），没有 LLaMA
+  变体、MoE、预训练权重发布；f16/AMP 只做自检探测，没有默认接入训练；GGUF 的 IQ 量化是简化
+  最近邻搜索，`IQ2_X` 实际落到 `IQ2_XS`。
+- **构建/文档**：v1.0.0 为 Pre-release，无 CI；Windows 交叉编译需手动补 `.toolchain/mingw-extra`
+  的 `libgcc` 路径；Linux GPU 版依赖厂商驱动，musl 单文件固定 CPU-only。aarch64 本次未重建，
+  macOS 不支持。旧 CPU 基准不代表现代云硬件；本文性能数据以 S4000 / RTX 3080 Ti 实测为准。
 
 ## 路线图
 
@@ -517,11 +535,18 @@ microforge/
 - [x] OpenCL GPU 后端（AMD/NVIDIA/Intel）+ 真机自检
 - [x] CPU 线程池 / 融合反向 / 寄存器外积 / 内存带宽优化
 - [x] GPU 权重缓存 / 多 GEMM 批量入队 / 自动 CPU-GPU 切分
-- [ ] **同一硬件 10× 吞吐**（多核 2D 切分、异步流水、通用后端、可选 AMP）
-- [ ] CUDA / MUSA / Ascend 的 Transformer 原生路径（目前走 OpenCL）
+- [x] CUDA / MUSA / HIP 的 resident Transformer 原生路径（MUSA 与 CUDA 已上卡；HIP 仅编译；
+      Ascend 仍走 OpenCL/MLP）
+- [x] MUSA BF16 线性/attention + 设备前/反向 + 向量化 AdamW + sumsq cap
+- [ ] **同一硬件 10× 吞吐 / 5000 tok/s**（受 57T GEMM 峰值与非 GEMM 开销限制）
+- [ ] CUDA/HIP BF16 GEMM、packed attention 与 1.7B 显存内验证
+- [ ] FlashAttention / 逐层 kernel 融合 / 更快的 gnorm 与 AdamW
+- [ ] 自研 SQMMA/TME 或可超过 57T 的 GEMM（WMMA/MUTLASS 原型已验证，尚未超过 muBLAS）
+- [ ] Ascend 原生 resident Transformer
 - [ ] 统一 `--bench`：每台机器自动报告 tok/s 与瓶颈
 - [ ] 更多模型结构（LLaMA 变体、MoE 实验）
 - [ ] 预训练模型与数据集发布
+- [ ] CI：Linux/Windows 构建 + CUDA/MUSA/ROCm 真机自检
 
 ---
 
@@ -572,7 +597,7 @@ mforge --no-admin gpu-check   # 有 GPU 时
 
 - `MFO_ATTN_FP32=1`：attention 反向 p/ds 矩阵改用 fp32（默认 t>=128 时用 fp16，省一半带宽）。
 - `MFO_ADAM_FP32=1`：AdamW m/v 强制 fp32（默认参数量 >=100M 时用 bf16，m/v 带宽减半）。
-- `MFO_GPU_TRACE=1`：打印 hipBLAS/attention kernel 阶段，调试用，正常训练建议关闭。
+- `MFO_GPU_TRACE=1`：打印厂商 BLAS/attention kernel 阶段，调试用，正常训练建议关闭。
 
 ## 摩尔线程 MUSA（MTT S4000 / mp_22）
 
@@ -599,12 +624,17 @@ timeout 180 ./mforge --no-admin lm-train ... --steps 1
 
 ## MUSA 性能与 checkpoint（S4000）
 
-- 训练 GEMM 默认走 `mublasGemmEx` + `MUBLAS_COMPUTE_32F_FAST_TF32`（TF32 Tensor Core，S4000 峰值 50 TFLOPS；FP32 峰值 25）。
-- `MFO_MUSA_TF32=0` 可回退 FP32 `mublasSgemm`。
-- attention 前/反向 kernel 使用 128-thread block（hd=128 时无空转线程）。
+- ≥100M 参数模型默认走 BF16 GEMM（`mublasGemmEx`，A/B=BF16、C=f32、compute=32F）；`MFO_MUSA_BF16=0`
+  回退 TF32（`MUBLAS_COMPUTE_32F_FAST_TF32`，S4000 峰值 50 TFLOPS）；`MFO_MUSA_TF32=0` 再回退
+  FP32 `mublasSgemm`。TF32 实测约 30.7T、BF16 约 57.2T（2048×5632×2048 微基准）。
+- attention 前/反向 kernel 使用 128-thread block（hd=128 时无空转线程）；BF16 attention 走
+  `pack_heads` + `mublasGemmStridedBatchedEx`，`MFO_ATTN_BF16=0` 可关闭。
 - MFLM checkpoint v2：master params 仍 f32，Adam m/v 按 bf16 落盘（与 resident 显存状态一致，可无损恢复常驻训练）；旧 v1 仍可加载。`MFO_CKPT_FP32=1` 强制写 v1/f32。
 
-## Batched attention（MUSA，1.7B S4000 冲 800 tok/s）
+## 历史：Batched attention（MUSA，1.7B S4000 冲 800 tok/s 阶段）
+
+> 这是 808 tok/s 阶段的 f32 batched attention 方案；后续已升级为 BF16 packed attention +
+> 激活转换缓存，当前 2100 tok/s 的实测见下文。保留本节说明演进过程。
 
 - attention 前/反向改用 `mublasSgemmStridedBatched`（按 head 交错布局：`lda=D`、batch stride=HD，无需 pack/unpack）+ 轻量 `attn_softmax_k` / `attn_ds_k` kernel；P 按 f32 按层缓存。
 - 去掉 attention 内部 sync，让 batched GEMM/kernel 与后续投影/FFN 在同一 stream 排队。
@@ -636,15 +666,16 @@ MUSA 上的优化按后端拆分：
 
 | 优化 | MUSA | CUDA | ROCm/HIP |
 |---|---|---|---|
-| 设备前向/反向（层间 `dcur`、caches、设备 RMSNorm 反向） | 已启用 | 已移植，未上卡验证 | 已移植，未上卡验证 |
-| 向量化 BF16 AdamW、sumsq cap=256 | 已启用 | 已移植，未上卡验证 | 已移植，未上卡验证 |
+| 设备前向/反向（层间 `dcur`、caches、设备 RMSNorm 反向） | 已启用 | 已移植，RTX 3080 Ti 小模型验证 | 已移植，未上 AMD 卡验证 |
+| 向量化 BF16 AdamW、sumsq cap=256 | 已启用 | 已移植，`resident-check` 验证 | 已移植，未上 AMD 卡验证 |
 | 宿主 embedding 并行 | 已启用 | 已共享（optim.rs） | 已共享（optim.rs） |
 | BF16 GEMM | 已启用 | 待移植（cuBLAS Ex） | 待移植（hipBLAS Ex） |
 | BF16 packed attention + 转换缓存 | 已启用 | 待移植 | 待移植 |
 
 CUDA/HIP 的 BF16 GEMM/attention 需要接 `cublasGemmEx`/`cublasGemmStridedBatchedEx` 和
-`hipblasGemmEx`/`hipblasGemmStridedBatchedEx`（以及新的 BF16 权重副本、AdamW 写回 wb），
-在没有 NVIDIA/AMD 卡的情况下无法验证符号和数值，因此没有改默认路径。
+`hipblasGemmEx`/`hipblasGemmStridedBatchedEx`（以及新的 BF16 权重副本、AdamW 写回 wb）。CUDA
+第一批量已在 RTX 3080 Ti 上验证；BF16 部分和 HIP/ROCm 的数值验证仍需 NVIDIA/AMD 卡，因此没有
+改默认路径。
 
 `MFO_DEV_LAYERS=0` 可在三个后端上强制回退旧的逐层宿主路径；`MFO_DEV_FWD=0` 只回退前向。
 
