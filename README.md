@@ -5,7 +5,7 @@
 [![Rust](https://img.shields.io/badge/rust-std--only-orange)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-lightgrey)]()
-[![Version](https://img.shields.io/badge/version-1.0.0--pre-blue)]()
+[![Version](https://img.shields.io/badge/version-1.0.1--pre-blue)]()
 [![Dependencies](https://img.shields.io/badge/dependencies-zero-brightgreen)]()
 
 `microforge` 是一个**零第三方 crate** 的深度学习训练框架：自动微分、MLP、Transformer LM、
@@ -52,6 +52,10 @@
 
 ## 新闻
 
+- **[2026.12] v1.0.1 patch**（[GitHub Release](https://github.com/User47385/microforge/releases/tag/v1.0.1)）：
+  交互菜单 GPU 探测改为隔离子进程，厂商 OpenCL/驱动 SIGFPE/SIGSEGV 不再拖垮菜单；
+  `lm-train --params <K|M|B>` 与交互菜单“模型参数量”自动推导 Transformer 形状；
+  README 后端/限制/路线图已与 CUDA/HIP/MUSA resident 实现对齐。
 - **[2026.12] v1.0.0 Pre-release**（[GitHub Release](https://github.com/User47385/microforge/releases/tag/v1.0.0)）：
   Transformer LM 训练 / 流式对话 / GGUF 导出；Linux x86-64（GPU / 静态 glibc / musl CPU）与
   Windows x86-64 构建产物；CPU 线程池、寄存器外积反向、AVX2/AVX-512 运行时调度。
