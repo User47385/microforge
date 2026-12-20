@@ -211,8 +211,21 @@ mforge --no-admin lm-train \
   --save-every 200 --log-every 10
 ```
 
+也可以只给目标参数量，由 BPE 词表自动推导 `d_model/heads/layers/d_ff`：
+
+```bash
+mforge --no-admin lm-train --bpe corpus.bpe --data corpus.bin --ckpt runs/lm.mflm \
+  --params 50M --seq 128 --max-seq 256 --batch 16 --steps 2000
+```
+
+`--params` 支持 `K`/`M`/`B` 单位（十进制：`1K=1000`、`1M=1e6`、`1B=1e9`，也支持小数如 `1.5M`）。
+该参数会覆盖 `--d-model` / `--heads` / `--layers` / `--d-ff`；启动时会打印目标参数量与推导出的
+实际形状。交互式菜单（训练 Transformer LM）也会询问“模型参数量”，直接回车表示手动填写各维度。
+`train-txt --params` 同样支持这些单位。
+
 | 参数 | 说明 | 默认 |
 |---|---|---|
+| `--params` | 目标参数量（K/M/B），自动推导模型形状 | 不启用 |
 | `--d-model` | 隐藏维度 | 128 |
 | `--heads` | 注意力头数 | 4 |
 | `--layers` | 层数 | 2 |

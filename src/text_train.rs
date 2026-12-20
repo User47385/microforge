@@ -194,7 +194,7 @@ pub fn run(opts: &TextTrainOptions) -> Result<()> {
     llm_train::train(&lm)
 }
 
-fn derive_config(vocab: usize, target: usize) -> (usize, usize, usize, usize, usize) {
+pub(crate) fn derive_config(vocab: usize, target: usize) -> (usize, usize, usize, usize, usize) {
     const D: &[usize] = &[
         64, 128, 192, 256, 320, 384, 512, 640, 768, 1024, 1280, 1536, 2048,
     ];

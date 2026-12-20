@@ -487,14 +487,33 @@ pub(crate) fn setup_gpu_only() -> Result<()> {
 
 pub(crate) fn cmd_lm_train(args: &[String]) -> Result<()> {
     let a = ArgMap::parse(args)?;
+    let bpe = PathBuf::from(a.req("bpe")?);
+    // `--params` is an ergonomic alternative to d-model/heads/layers/d-ff;
+    // it uses the BPE vocabulary to derive a matching Transformer shape.
+    let (d_model, n_heads, n_layers, d_ff) = if let Some(size_s) = a.get("params") {
+        let target = crate::text_train::parse_size(size_s)?;
+        let vocab = crate::bpe::Bpe::load(&bpe)?.vocab_size() as usize;
+        let (d, h, l, f, actual) = crate::text_train::derive_config(vocab, target);
+        eprintln!(
+            "模型参数量 --params {size_s}（目标 {target}，vocab {vocab}）→ 实际约 {actual}: d_model={d} / heads={h} / layers={l} / d_ff={f}"
+        );
+        (d, h, l, f)
+    } else {
+        (
+            a.usize_or("d-model", 128)?,
+            a.usize_or("heads", 4)?,
+            a.usize_or("layers", 2)?,
+            a.usize_or("d-ff", 512)?,
+        )
+    };
     let opts = crate::llm_train::LmTrainOptions {
-        bpe: PathBuf::from(a.req("bpe")?),
+        bpe,
         data: PathBuf::from(a.req("data")?),
         ckpt: PathBuf::from(a.req("ckpt")?),
-        d_model: a.usize_or("d-model", 128)?,
-        n_heads: a.usize_or("heads", 4)?,
-        n_layers: a.usize_or("layers", 2)?,
-        d_ff: a.usize_or("d-ff", 512)?,
+        d_model,
+        n_heads,
+        n_layers,
+        d_ff,
         seq_len: a.usize_or("seq", 64)?,
         max_seq: a.usize_or("max-seq", 512)?,
         batch_size: a.usize_or("batch", 8)?,
@@ -638,6 +657,7 @@ LLM 数据管线:
 
 Transformer LM（P1，CPU 参考实现）:
   lm-train  --bpe runs/corpus.bpe --data runs/corpus.bin --ckpt runs/lm.mflm
+            [--params 1M]   # 也可用 K/M/B 指定目标参数量（1K=1000，1M=1e6，1B=1e9）
             [--d-model 128] [--heads 4] [--layers 2] [--d-ff 512]
             [--seq 64] [--max-seq 512] [--batch 8] [--workers 自动=核心数]
             [--steps 1000] [--lr 3e-4] [--weight-decay 0.1] [--grad-clip 1.0]

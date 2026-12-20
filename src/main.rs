@@ -99,6 +99,17 @@ fn maybe_inhibit() {
 }
 
 fn main() {
+    // Internal helper: enumerate GPU devices in a disposable child process so
+    // a vendor driver/OpenCL SIGFPE/SIGSEGV cannot take down the interactive menu.
+    if std::env::var_os("MFO_GPU_PROBE").is_some() {
+        #[cfg(feature = "gpu")]
+        {
+            for line in crate::gpu::enumerate_devices() {
+                println!("{line}");
+            }
+        }
+        return;
+    }
     #[cfg(unix)]
     maybe_inhibit();
     priority::keep_awake();

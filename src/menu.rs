@@ -3,8 +3,11 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use crate::autograd;
 use crate::backend::Device;
@@ -185,17 +188,69 @@ fn cpu_summary() -> String {
     }
 }
 
+/// Probe the GPU in a child process.  A vendor OpenCL/driver bug can raise
+/// SIGFPE/SIGSEGV inside `enumerate_devices` on some hosts; a menu must never
+/// die because a status line could not be collected.  The child is the same
+/// binary with `MFO_GPU_PROBE=1`; see `main.rs`.
+#[cfg(feature = "gpu")]
+fn probe_gpu_isolated() -> Option<Vec<String>> {
+    let exe = std::env::current_exe().ok()?;
+    let mut child = Command::new(exe)
+        .arg("--no-admin")
+        .env("MFO_GPU_PROBE", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                break;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return None,
+        }
+    }
+    let mut stdout = child.stdout.take()?;
+    let mut buf = Vec::new();
+    stdout.read_to_end(&mut buf).ok()?;
+    let lines: Vec<String> = String::from_utf8_lossy(&buf)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    if lines.is_empty() { None } else { Some(lines) }
+}
+
 fn device_lines() -> Vec<String> {
     let mut out = Vec::new();
     #[cfg(feature = "gpu")]
     {
-        let gpus = crate::gpu::enumerate_devices();
-        if gpus.is_empty() {
-            out.push("GPU: 未检测到可用显卡（使用 CPU）—— AMD/Intel 核显请装显卡驱动的 OpenCL：Linux mesa-opencl-icd / rocm-opencl-runtime，Windows 安装显卡驱动".to_string());
-        } else {
-            for g in gpus {
-                out.push(format!("GPU: {g}"));
+        static ONCE: OnceLock<Option<Vec<String>>> = OnceLock::new();
+        let gpus = ONCE.get_or_init(probe_gpu_isolated);
+        match gpus {
+            Some(lines) => {
+                for g in lines {
+                    out.push(format!("GPU: {g}"));
+                }
             }
+            None => out.push(
+                "GPU: 探测失败（设备枚举子进程异常/超时）；本次使用 CPU，不影响训练参数配置"
+                    .to_string(),
+            ),
         }
     }
     #[cfg(not(feature = "gpu"))]
@@ -782,10 +837,30 @@ fn menu_lm_train(cfg: &mut Cfg, gpu_only: bool) -> Result<()> {
     let data = prompt("token 语料", &cfg.get("token_data", "runs/corpus.bin"))?;
     let ckpt = prompt("检查点输出", &cfg.get("lm_ckpt", "runs/lm.mflm"))?;
     let resume = prompt_bool("从该检查点续训", false)?;
-    let d_model = prompt_usize("d_model", 128)?;
-    let heads = prompt_usize("heads", 4)?;
-    let layers = prompt_usize("layers", 2)?;
-    let d_ff = prompt_usize("d_ff", 512)?;
+    let params_s = prompt(
+        "模型参数量 [K/M/B，如 1M / 50M / 1B；回车=手动填 d_model/heads/layers/d_ff]",
+        &cfg.get("model_params", ""),
+    )?;
+    let (d_model, heads, layers, d_ff) = if !params_s.trim().is_empty() {
+        let target = crate::text_train::parse_size(&params_s)?;
+        let vocab = crate::bpe::Bpe::load(std::path::Path::new(&bpe))?.vocab_size() as usize;
+        let (d, h, l, f, actual) = crate::text_train::derive_config(vocab, target);
+        println!(
+            "模型参数量 {}（目标 {}）→ 实际约 {}：d_model={} / heads={} / layers={} / d_ff={}",
+            params_s, target, actual, d, h, l, f
+        );
+        (d, h, l, f)
+    } else {
+        (
+            prompt_usize("d_model", 128)?,
+            prompt_usize("heads", 4)?,
+            prompt_usize("layers", 2)?,
+            prompt_usize("d_ff", 512)?,
+        )
+    };
+    if !params_s.trim().is_empty() {
+        cfg.set("model_params", params_s.trim().to_string());
+    }
     let seq = prompt_usize("训练 seq", 64)?;
     let max_seq = prompt_usize("最大 seq", seq.max(512))?;
     let batch = prompt_usize("batch", 8)?;
