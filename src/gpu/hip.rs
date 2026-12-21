@@ -2610,11 +2610,11 @@ fn bf16_to_f32(b: u16) -> f32 {
 static BF16_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn bf16_enabled() -> bool {
-    // RDNA3/gfx1100 (Radeon PRO W7900D) measured hipBLAS BF16 linear/FFN
-    // ~5.5x slower than FP32 (BF16 attention off made no difference), so HIP
-    // defaults to the faster FP32 path.  Opt in explicitly on CDNA cards:
-    //   MFO_HIP_BF16=1
-    std::env::var("MFO_HIP_BF16").map(|v| v == "1").unwrap_or(false)
+    // gfx1100 measured: hipBLAS BF16->F32 is ~6x slower than BF16->BF16
+    // (10.6T vs 67T), so the HIP BF16 path computes into BF16 output and
+    // converts to F32.  With that adaptation BF16 beats FP32 (1.7B batch8:
+    // 2435 vs 1591 tok/s).  Use MFO_HIP_BF16=0 to force the FP32 fallback.
+    std::env::var("MFO_HIP_BF16").map(|v| v != "0").unwrap_or(true)
 }
 
 fn bf16_active() -> bool {
