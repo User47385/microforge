@@ -3456,9 +3456,8 @@ pub(crate) fn resident_path_check() -> std::result::Result<String, String> {
         return Err("常驻路径: resident_init 失败".into());
     }
     let x: Vec<f32> = (0..m * k).map(|i| ((i * 5 + 2) % 13) as f32 * 0.02).collect();
-    let w = params.clone();
     let mut y = vec![0.0f32; m * n];
-    let wdev = resident_weight_ptr(&w).ok_or("常驻路径: 权重未注册")?;
+    let wdev = resident_weight_ptr(&params).ok_or("常驻路径: 权重未注册")?;
     let ok = with_ctx(|c| unsafe { c.gemm_a_dev_b("gemm_nt", m, n, k, &x, wdev, &mut y, false) })
         .and_then(|r| r.ok())
         .is_some();
@@ -3469,7 +3468,7 @@ pub(crate) fn resident_path_check() -> std::result::Result<String, String> {
     for row in 0..m {
         for col in 0..n {
             let mut s = 0.0f32;
-            for t in 0..k { s += x[row * k + t] * w[col * k + t]; }
+            for t in 0..k { s += x[row * k + t] * params[col * k + t]; }
             r[row * n + col] = s;
         }
     }
