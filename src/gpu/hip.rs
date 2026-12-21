@@ -4671,7 +4671,7 @@ pub(crate) fn attention_backward_resident(
             c.up(cob, cos)?;
             c.up(sib, sin)?;
             // dWo = d_xmid^T · ctx
-            c.gemm_dw_nn(dd, lay.ctx, god, n, d)?;
+            c.gemm_dev3_async("gemm_tn", d, d, n, dd, lay.ctx, god, false)?;
             // d_ctx = d_xmid · Wo^T
             c.gemm_dev3_async("gemm_nn", n, d, d, dd, od, cc.dctx, false)?;
             let scale = 1.0f32 / (hd as f32).sqrt();
@@ -4697,9 +4697,9 @@ pub(crate) fn attention_backward_resident(
             }
             c.rope_dev(cc.dq, cc.dk, cob, sib, n, t, nh, hd / 2, d, true)?;
             // dWq/dWk/dWv
-            c.gemm_dw_nn(cc.dq, lay.xn1, gqd, n, d)?;
-            c.gemm_dw_nn(cc.dk, lay.xn1, gkd, n, d)?;
-            c.gemm_dw_nn(cc.dv, lay.xn1, gvd, n, d)?;
+            c.gemm_dev3_async("gemm_tn", d, d, n, cc.dq, lay.xn1, gqd, false)?;
+            c.gemm_dev3_async("gemm_tn", d, d, n, cc.dk, lay.xn1, gkd, false)?;
+            c.gemm_dev3_async("gemm_tn", d, d, n, cc.dv, lay.xn1, gvd, false)?;
             // d_xn1 = dq·Wq^T + dk·Wk^T + dv·Wv^T
             c.gemm_dev3_async("gemm_nn", n, d, d, cc.dq, qd, cc.dxn1, false)?;
             c.gemm_dev3_async("gemm_nn", n, d, d, cc.dk, kd, cc.dxn1, true)?;
@@ -5106,7 +5106,7 @@ pub(crate) fn backward_layers_device_hip(
                         resident_grad_ptr(&g[woo..woo + d * d]),
                     ) else { return Err(Error::msg("attention 梯度未常驻")) };
                     c.up(normbuf, &p[n1o..n1o + d])?;
-                    c.gemm_dw_nn(dcur_dev, lay.ctx, god, n, d)?;
+                    c.gemm_dev3_async("gemm_tn", d, d, n, dcur_dev, lay.ctx, god, false)?;
                     c.gemm_dev3_async("gemm_nn", n, d, d, dcur_dev, od, ac.dctx, false)?;
                     let scale = 1.0f32 / (hd as f32).sqrt();
                     if ac.attn_bf16 {
@@ -5130,9 +5130,9 @@ pub(crate) fn backward_layers_device_hip(
                         )?;
                     }
                     c.rope_dev(ac.dq, ac.dk, cosb, sinb, n, t, nh, hd / 2, d, true)?;
-                    c.gemm_dw_nn(ac.dq, lay.xn1, gqd, n, d)?;
-                    c.gemm_dw_nn(ac.dk, lay.xn1, gkd, n, d)?;
-                    c.gemm_dw_nn(ac.dv, lay.xn1, gvd, n, d)?;
+                    c.gemm_dev3_async("gemm_tn", d, d, n, ac.dq, lay.xn1, gqd, false)?;
+                    c.gemm_dev3_async("gemm_tn", d, d, n, ac.dk, lay.xn1, gkd, false)?;
+                    c.gemm_dev3_async("gemm_tn", d, d, n, ac.dv, lay.xn1, gvd, false)?;
                     c.gemm_dev3_async("gemm_nn", n, d, d, ac.dq, qd, ac.dxn1, false)?;
                     c.gemm_dev3_async("gemm_nn", n, d, d, ac.dk, kd, ac.dxn1, true)?;
                     c.gemm_dev3_async("gemm_nn", n, d, d, ac.dv, vd, ac.dxn1, true)?;
