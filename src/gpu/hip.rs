@@ -766,7 +766,7 @@ extern "C" __global__ void k_adamw_bf16(float* p, float* g, unsigned short* m,
         float4 pv = p4[i], gv = g4[i];
         unsigned long long mq = *(unsigned long long*)(m2 + (i << 2));
         unsigned long long vq = *(unsigned long long*)(v2 + (i << 2));
-        unsigned long long wq = wb ? *(unsigned long long*)(wb + (i << 2)) : 0ull;
+        unsigned long long wq = 0ull; // wb is write-only here; skip the load
         unsigned short* ms = reinterpret_cast<unsigned short*>(&mq);
         unsigned short* vs = reinterpret_cast<unsigned short*>(&vq);
         unsigned short* ws = reinterpret_cast<unsigned short*>(&wq);
@@ -3813,7 +3813,7 @@ impl Ctx {
         let cap: u64 = std::env::var("MFO_SUMSQ_BLOCKS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(256)
+            .unwrap_or(1024)
             .clamp(1, 65536);
         let grid = ((((len as u64 + 3) / 4) + 255) / 256).min(cap) as u32;
         let mut gp = g;
