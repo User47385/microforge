@@ -4966,13 +4966,25 @@ pub(crate) fn forward_layers_device_hip(
             let attn = attn_cache().lock().unwrap();
             let ac = attn.as_ref().ok_or_else(|| Error::msg("attention cache 未初始化"))?;
             let xfinal = c.buffer(n * d * 4)?;
-            let normbuf = c.buffer(d * 4)?;
+            let normbuf = c.buffer(2 * layers * d * 4)?;
             let cosb = c.buffer(t * (hd / 2) * 4)?;
             let sinb = c.buffer(t * (hd / 2) * 4)?;
             let res = (|| -> Result<Vec<f32>> {
                 c.up(cosb, cos)?;
                 c.up(sinb, sin)?;
                 c.up(ac.layers[0].xin, x0)?;
+                // Upload all norm gammas once per step: per-layer H2D copies
+                // serialize the HIP queue and cost far more than the copy.
+                let mut gammas = vec![0.0f32; 2 * layers * d];
+                for l in 0..layers {
+                    let fo = off(&format!("blk.{l}.ffn_norm.weight"))
+                        .ok_or_else(|| Error::msg(format!("找不到张量 blk.{l}.ffn_norm.weight")))?;
+                    let ao = off(&format!("blk.{l}.attn_norm.weight"))
+                        .ok_or_else(|| Error::msg(format!("找不到张量 blk.{l}.attn_norm.weight")))?;
+                    gammas[(2 * l) * d..(2 * l + 1) * d].copy_from_slice(&p[fo..fo + d]);
+                    gammas[(2 * l + 1) * d..(2 * l + 2) * d].copy_from_slice(&p[ao..ao + d]);
+                }
+                c.up(normbuf, &gammas)?;
                 for l in 0..layers {
                     let t_lay = std::time::Instant::now();
                     c.clear_bf16_cache();
@@ -5004,9 +5016,10 @@ pub(crate) fn forward_layers_device_hip(
                     ) else { return Err(Error::msg("FFN 权重未常驻")) };
                     // ---------- attention ----------
                     let xin = al.xin;
-                    c.up(normbuf, &p[n1o..n1o + d])?;
                     let (mut rows, mut dd, mut eps, mut pad) = (n as i32, d as i32, 1e-5f32, 0i32);
-                    let mut xp = xin; let mut gp = normbuf; let mut op = al.xn1;
+                    let mut xp = xin;
+                    let mut gp = (normbuf as *mut u8).add((2 * l + 1) * d * 4) as *mut c_void;
+                    let mut op = al.xn1;
                     let mut args: [*mut c_void; 7] = [
                         &mut xp as *mut *mut c_void as *mut c_void,
                         &mut gp as *mut *mut c_void as *mut c_void,
@@ -5045,8 +5058,9 @@ pub(crate) fn forward_layers_device_hip(
                     let t_ffn0 = std::time::Instant::now();
                     // ---------- FFN ----------
                     c.clear_bf16_cache();
-                    c.up(normbuf, &p[n2o..n2o + d])?;
-                    let mut xp2 = xmid; let mut gp2 = normbuf; let mut op2 = fl.xn2;
+                    let mut xp2 = xmid;
+                    let mut gp2 = (normbuf as *mut u8).add((2 * l) * d * 4) as *mut c_void;
+                    let mut op2 = fl.xn2;
                     let mut args2: [*mut c_void; 7] = [
                         &mut xp2 as *mut *mut c_void as *mut c_void,
                         &mut gp2 as *mut *mut c_void as *mut c_void,
@@ -5081,7 +5095,7 @@ pub(crate) fn forward_layers_device_hip(
                 c.down(xfinal, &mut out)?;
                 Ok(out)
             })();
-            let _ = (c.release(xfinal, n * d * 4), c.release(normbuf, d * 4));
+            let _ = (c.release(xfinal, n * d * 4), c.release(normbuf, 2 * layers * d * 4));
             let _ = (c.release(cosb, t * (hd / 2) * 4), c.release(sinb, t * (hd / 2) * 4));
             res
         }
@@ -5140,13 +5154,23 @@ pub(crate) fn backward_layers_device_hip(
             let dcur_dev = c.buffer(n * d * 4)?;
             let dg_dev = c.buffer(2 * layers * d * 4)?;
             let invbuf = c.buffer(n * 4)?;
-            let normbuf = c.buffer(d * 4)?;
+            let normbuf = c.buffer(2 * layers * d * 4)?;
             let cosb = c.buffer(t * (hd / 2) * 4)?;
             let sinb = c.buffer(t * (hd / 2) * 4)?;
             let res = (|| -> Result<Vec<f32>> {
                 c.up(dcur_dev, dcur)?;
                 c.up(cosb, cos)?;
                 c.up(sinb, sin)?;
+                let mut gammas = vec![0.0f32; 2 * layers * d];
+                for l in 0..layers {
+                    let fo = off(&format!("blk.{l}.ffn_norm.weight"))
+                        .ok_or_else(|| Error::msg(format!("找不到张量 blk.{l}.ffn_norm.weight")))?;
+                    let ao = off(&format!("blk.{l}.attn_norm.weight"))
+                        .ok_or_else(|| Error::msg(format!("找不到张量 blk.{l}.attn_norm.weight")))?;
+                    gammas[(2 * l) * d..(2 * l + 1) * d].copy_from_slice(&p[fo..fo + d]);
+                    gammas[(2 * l + 1) * d..(2 * l + 2) * d].copy_from_slice(&p[ao..ao + d]);
+                }
+                c.up(normbuf, &gammas)?;
                 for l in (0..layers).rev() {
                     let t_lay = std::time::Instant::now();
                     c.clear_bf16_cache();
@@ -5170,7 +5194,6 @@ pub(crate) fn backward_layers_device_hip(
                         resident_grad_ptr(&g[w3o..w3o + f * d]),
                         resident_grad_ptr(&g[w2o..w2o + d * f]),
                     ) else { return Err(Error::msg("FFN 梯度未常驻")) };
-                    c.up(normbuf, &p[n2o..n2o + d])?;
                     c.gemm_dev3_async("gemm_tn", d, f, n, dcur_dev, lay.h, g2d, false)?;
                     c.gemm_dev3_async("gemm_nn", n, f, d, dcur_dev, w2d, fc.dffn, false)?;
                     let total = n * f;
@@ -5195,7 +5218,7 @@ pub(crate) fn backward_layers_device_hip(
                     c.gemm_dev3_async("gemm_nn", n, d, f, fc.dup, w3d, fc.tmp, true)?;
                     let mut xp = lay.xmid;
                     let mut dyp = fc.tmp;
-                    let mut wp = normbuf;
+                    let mut wp = (normbuf as *mut u8).add((2 * l) * d * 4) as *mut c_void;
                     let mut dxp = dcur_dev;
                     let mut resp = dcur_dev;
                     let mut invp = invbuf;
@@ -5252,7 +5275,6 @@ pub(crate) fn backward_layers_device_hip(
                         resident_grad_ptr(&g[wvo..wvo + d * d]),
                         resident_grad_ptr(&g[woo..woo + d * d]),
                     ) else { return Err(Error::msg("attention 梯度未常驻")) };
-                    c.up(normbuf, &p[n1o..n1o + d])?;
                     c.gemm_dev3_async("gemm_tn", d, d, n, dcur_dev, lay.ctx, god, false)?;
                     c.gemm_dev3_async("gemm_nn", n, d, d, dcur_dev, od, ac.dctx, false)?;
                     let scale = 1.0f32 / (hd as f32).sqrt();
@@ -5285,7 +5307,7 @@ pub(crate) fn backward_layers_device_hip(
                     c.gemm_dev3_async("gemm_nn", n, d, d, ac.dv, vd, ac.dxn1, true)?;
                     let mut xp = lay.xin;
                     let mut dyp = ac.dxn1;
-                    let mut wp = normbuf;
+                    let mut wp = (normbuf as *mut u8).add((2 * l + 1) * d * 4) as *mut c_void;
                     let mut dxp = dcur_dev;
                     let mut resp = dcur_dev;
                     let mut invp = invbuf;
@@ -5347,7 +5369,7 @@ pub(crate) fn backward_layers_device_hip(
                 Ok(out)
             })();
             let _ = (c.release(dcur_dev, n * d * 4), c.release(dg_dev, 2 * layers * d * 4));
-            let _ = (c.release(invbuf, n * 4), c.release(normbuf, d * 4));
+            let _ = (c.release(invbuf, n * 4), c.release(normbuf, 2 * layers * d * 4));
             let _ = (c.release(cosb, t * (hd / 2) * 4), c.release(sinb, t * (hd / 2) * 4));
             res
         }
