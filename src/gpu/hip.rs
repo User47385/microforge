@@ -730,6 +730,16 @@ extern "C" __global__ void k_bf16_to_f32_add(const unsigned short* src, float* d
         dst[i] = add ? dst[i] + v : v;
     }
 }
+extern "C" __global__ void k_bf16_transpose(const unsigned short* src, unsigned short* dst, int rows, int cols) {
+    long total = (long)rows * cols;
+    long idx = blockIdx.x * (long)blockDim.x + threadIdx.x;
+    long stride = (long)gridDim.x * blockDim.x;
+    for (; idx < total; idx += stride) {
+        int r = (int)(idx / cols);
+        int c = (int)(idx - (long)r * cols);
+        dst[(long)c * rows + r] = src[idx];
+    }
+}
 extern "C" __global__ void k_adamw_bf16(float* p, float* g, unsigned short* m,
                                         unsigned short* v, unsigned short* wb, long n,
                                         float lr, float wd, float b1, float b2,
@@ -3650,15 +3660,37 @@ impl Ctx {
                 self.bf16_cached(b, k * n)?
             };
             // On gfx1100 hipBLAS BF16->F32 is ~6x slower than BF16->BF16
-            // (10.6T vs 67T): compute into BF16 scratch, then convert/add to F32.
+            // (10.6T vs 67T), and NN is 67T while TN is 24T.  For forward
+            // linear GEMMs (`gemm_nt` with a resident weight) transpose the
+            // resident BF16 weight [n,k] -> [k,n] and run `gemm_nn`.
+            let mut wbt: *mut c_void = std::ptr::null_mut();
+            let (gkind, gb) = if kind == "gemm_nt" {
+                if let Some(wb) = resident_bf16_weight(b) {
+                    let t = self.buffer(k * n * 2)?;
+                    let r = self.dev_transpose_bf16(wb, t, n, k);
+                    if let Err(e) = r {
+                        self.release(t, k * n * 2);
+                        return Err(e);
+                    }
+                    wbt = t;
+                    ("gemm_nn", t)
+                } else {
+                    (kind, bb)
+                }
+            } else {
+                (kind, bb)
+            };
             let out_elems = m * n;
             let tmp = self.buffer(out_elems * 2)?;
-            if let Some(true) = self.blas_gemm_bf16_c16(kind, m, n, k, ab, bb, tmp) {
+            let ok = self.blas_gemm_bf16_c16(gkind, m, n, k, ab, gb, tmp);
+            if let Some(true) = ok {
                 let r = self.dev_bf16_to_f32_add(tmp, c, out_elems, add);
                 self.release(tmp, out_elems * 2);
+                if !wbt.is_null() { self.release(wbt, k * n * 2); }
                 return r;
             }
             self.release(tmp, out_elems * 2);
+            if !wbt.is_null() { self.release(wbt, k * n * 2); }
             // BF16 unsupported/failed: fall through to the FP32 path.
         }
         self.enqueue(kind, m, n, k, a, b, c, add)
@@ -3675,6 +3707,23 @@ impl Ctx {
             &mut n as *mut i64 as *mut c_void,
         ];
         self.launch_raw("k_f32_to_bf16", &mut args, grid, 256)
+    }
+
+    unsafe fn dev_transpose_bf16(&self, src: *mut c_void, dst: *mut c_void, rows: usize, cols: usize) -> Result<()> {
+        let total = rows * cols;
+        if total == 0 { return Ok(()); }
+        let grid = (((total as u64 + 255) / 256).min(4096)) as u32;
+        let mut sp = src;
+        let mut dp = dst;
+        let mut rr = rows as i32;
+        let mut cc = cols as i32;
+        let mut args: [*mut c_void; 4] = [
+            &mut sp as *mut *mut c_void as *mut c_void,
+            &mut dp as *mut *mut c_void as *mut c_void,
+            &mut rr as *mut i32 as *mut c_void,
+            &mut cc as *mut i32 as *mut c_void,
+        ];
+        self.launch_raw("k_bf16_transpose", &mut args, grid, 256)
     }
 
     unsafe fn dev_bf16_to_f32_add(&self, src: *mut c_void, dst: *mut c_void, len: usize, add: bool) -> Result<()> {
