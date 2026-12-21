@@ -863,44 +863,75 @@ extern "C" __global__ void unpack_heads_bf16_k(const unsigned short* src, float*
         d[i] = bf16_to_f32(src[((long)(b * NH + h) * T + t) * HD + hd]);
     }
 }
-extern "C" __global__ void attn_softmax_bf16_scores_k(const unsigned short* s, unsigned short* p, int T, float scale, int pad) {
+extern "C" __global__ void attn_softmax_bf16_scores_k(const unsigned short* s, unsigned short* p, int T, float scale, int pad, int rows) {
     (void)pad;
-    int idx = blockIdx.x;
-    int tid = threadIdx.x;
-    int row = idx % T;
-    int bh = idx / T;
-    long base = ((long)bh * T + row) * T;
-    const unsigned short* sr = s + base;
-    unsigned short* pr = p + base;
-    __shared__ float red[256];
+    int lane = threadIdx.x & 31;
+    int sub = threadIdx.x >> 5;
+    int row = blockIdx.x * 8 + sub;
+    bool active = row < rows;
+    int r = row % T;
+    int bh = row / T;
+    long base = ((long)bh * T + r) * T;
+    __shared__ float red[8][32];
     float mx = -1e30f;
-    for (int j = tid; j <= row; j += blockDim.x) mx = fmaxf(mx, bf16_to_f32(sr[j]) * scale);
-    mx = bmax(red, mx);
-    float sum = 0.f;
-    for (int j = tid; j <= row; j += blockDim.x) {
-        float e = __expf(bf16_to_f32(sr[j]) * scale - mx);
-        pr[j] = f2bf16(e);
-        sum += e;
+    if (active) {
+        for (int j = lane; j <= r; j += 32) mx = fmaxf(mx, bf16_to_f32(s[base + j]) * scale);
     }
-    float inv = 1.f / bsum(red, sum);
-    for (int j = tid; j < T; j += blockDim.x) {
-        pr[j] = (j <= row) ? f2bf16(__uint_as_float((unsigned)pr[j] << 16) * inv) : 0;
+    red[sub][lane] = mx;
+    __syncthreads();
+    for (int off = 16; off > 0; off >>= 1) {
+        if (lane < off) red[sub][lane] = fmaxf(red[sub][lane], red[sub][lane + off]);
+        __syncthreads();
+    }
+    float maxv = red[sub][0];
+    __syncthreads();
+    float sum = 0.f;
+    if (active) {
+        for (int j = lane; j <= r; j += 32) {
+            float e = __expf(bf16_to_f32(s[base + j]) * scale - maxv);
+            p[base + j] = f2bf16(e);
+            sum += e;
+        }
+    }
+    red[sub][lane] = sum;
+    __syncthreads();
+    for (int off = 16; off > 0; off >>= 1) {
+        if (lane < off) red[sub][lane] += red[sub][lane + off];
+        __syncthreads();
+    }
+    float inv = 1.f / red[sub][0];
+    if (active) {
+        for (int j = lane; j < T; j += 32) {
+            p[base + j] = (j <= r) ? f2bf16(bf16_to_f32(p[base + j]) * inv) : 0;
+        }
     }
 }
 extern "C" __global__ void attn_ds_bf16_scores_k(const unsigned short* p, const unsigned short* dp, unsigned short* ds, int T,
-                                                 float scale, int pad) {
+                                                 float scale, int pad, int rows) {
     (void)pad;
-    int idx = blockIdx.x;
-    int tid = threadIdx.x;
-    int row = idx % T;
-    int bh = idx / T;
-    long base = ((long)bh * T + row) * T;
-    __shared__ float red[256];
+    int lane = threadIdx.x & 31;
+    int sub = threadIdx.x >> 5;
+    int row = blockIdx.x * 8 + sub;
+    bool active = row < rows;
+    int r = row % T;
+    int bh = row / T;
+    long base = ((long)bh * T + r) * T;
+    __shared__ float red[8][32];
     float spdp = 0.f;
-    for (int j = tid; j <= row; j += blockDim.x) spdp += bf16_to_f32(p[base + j]) * bf16_to_f32(dp[base + j]);
-    spdp = bsum(red, spdp);
-    for (int j = tid; j < T; j += blockDim.x) {
-        ds[base + j] = (j <= row) ? f2bf16(bf16_to_f32(p[base + j]) * (bf16_to_f32(dp[base + j]) - spdp) * scale) : 0;
+    if (active) {
+        for (int j = lane; j <= r; j += 32) spdp += bf16_to_f32(p[base + j]) * bf16_to_f32(dp[base + j]);
+    }
+    red[sub][lane] = spdp;
+    __syncthreads();
+    for (int off = 16; off > 0; off >>= 1) {
+        if (lane < off) red[sub][lane] += red[sub][lane + off];
+        __syncthreads();
+    }
+    float sum = red[sub][0];
+    if (active) {
+        for (int j = lane; j < T; j += 32) {
+            ds[base + j] = (j <= r) ? f2bf16(bf16_to_f32(p[base + j]) * (bf16_to_f32(dp[base + j]) - sum) * scale) : 0;
+        }
     }
 }
 extern "C" __global__ void attn_softmax_k(const float* s, float* p, int T, float scale, int pad) {
@@ -4417,14 +4448,16 @@ impl Ctx {
         let mut ti = t as i32;
         let mut sc = scale;
         let mut pad = 0i32;
-        let mut args: [*mut c_void; 5] = [
+        let mut rows = (heads * t) as i32;
+        let mut args: [*mut c_void; 6] = [
             &mut sp as *mut *mut c_void as *mut c_void,
             &mut pp as *mut *mut c_void as *mut c_void,
             &mut ti as *mut i32 as *mut c_void,
             &mut sc as *mut f32 as *mut c_void,
             &mut pad as *mut i32 as *mut c_void,
+            &mut rows as *mut i32 as *mut c_void,
         ];
-        self.launch_raw("attn_softmax_bf16_scores_k", &mut args, (heads * t) as u32, 128)?;
+        self.launch_raw("attn_softmax_bf16_scores_k", &mut args, ((heads * t + 7) / 8) as u32, 256)?;
         self.batched_gemm_bf16_c16(111, 111, hd, t, t, vh, hd, t * hd, p_bf, t, t * t, tmp_bf, hd, t * hd, heads)?;
         self.unpack_heads_bf16(tmp_bf, out, b, t, nh, hd)
     }
@@ -4450,15 +4483,17 @@ impl Ctx {
         let mut ti = t as i32;
         let mut sc = scale;
         let mut pad = 0i32;
-        let mut args: [*mut c_void; 6] = [
+        let mut rows = (heads * t) as i32;
+        let mut args: [*mut c_void; 7] = [
             &mut pp as *mut *mut c_void as *mut c_void,
             &mut dpp as *mut *mut c_void as *mut c_void,
             &mut dsp as *mut *mut c_void as *mut c_void,
             &mut ti as *mut i32 as *mut c_void,
             &mut sc as *mut f32 as *mut c_void,
             &mut pad as *mut i32 as *mut c_void,
+            &mut rows as *mut i32 as *mut c_void,
         ];
-        self.launch_raw("attn_ds_bf16_scores_k", &mut args, (heads * t) as u32, 128)?;
+        self.launch_raw("attn_ds_bf16_scores_k", &mut args, ((heads * t + 7) / 8) as u32, 256)?;
         self.batched_gemm_bf16_c16(111, 112, hd, t, t, doh, hd, t * hd, p_bf, t, t * t, tmp_bf, hd, t * hd, heads)?;
         self.unpack_heads_bf16(tmp_bf, dv, b, t, nh, hd)?;
         self.batched_gemm_bf16_c16(111, 111, hd, t, t, kh, hd, t * hd, ds_bf, t, t * t, tmp_bf, hd, t * hd, heads)?;
