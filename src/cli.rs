@@ -174,7 +174,7 @@ pub fn dispatch(cmd: &str, args: &[String]) -> Result<()> {
             Ok(())
         }
         "version" | "--version" | "-V" => {
-            println!("microforge {} (pre-release)", env!("CARGO_PKG_VERSION"));
+            println!("microforge {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         "menu" => crate::menu::run(),

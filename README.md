@@ -5,7 +5,7 @@
 [![Rust](https://img.shields.io/badge/rust-std--only-orange)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-lightgrey)]()
-[![Version](https://img.shields.io/badge/version-1.0.1--pre-blue)]()
+[![Version](https://img.shields.io/badge/version-2.0.0-blue)]()
 [![Dependencies](https://img.shields.io/badge/dependencies-zero-brightgreen)]()
 
 `microforge` 是一个**零第三方 crate** 的深度学习训练框架：自动微分、MLP、Transformer LM、
@@ -52,6 +52,12 @@
 
 ## 新闻
 
+- **[2026.12] v2.0.0**（[GitHub Release](https://github.com/User47385/microforge/releases/tag/v2.0.0)）：
+  **ROCm/HIP 原生 resident 训练与 BF16 优化**——Radeon PRO W7900D 48GB（ROCm 7.2.4 / gfx1100）上
+  1.7B（d2048/32层/ff5632，batch8×seq256）batch8 三步累计 **2731 tok/s**（稳态约 3840），
+  batch16 两步累计 **3214 tok/s**（稳态约 4335，显存 94.4%），同机 FP32 3 步累计 1591。
+  HIP 现默认 BF16：BF16→BF16 输出 + F32 转换、前向权重转置 NN、BF16 packed attention、
+  8 行/block softmax/ds、norm gamma 一次上传、向量化 pack/unpack、C=BF16 的 AdamW wb 写回。
 - **[2026.12] v1.0.1 patch**（[GitHub Release](https://github.com/User47385/microforge/releases/tag/v1.0.1)）：
   交互菜单 GPU 探测改为隔离子进程，厂商 OpenCL/驱动 SIGFPE/SIGSEGV 不再拖垮菜单；
   `lm-train --params <K|M|B>` 与交互菜单“模型参数量”自动推导 Transformer 形状；
@@ -63,10 +69,6 @@
   同卡基线 988）；设备前/反向、BF16 线性/attention、BF16 激活缓存、向量化 AdamW、sumsq cap。
 - **[2026.12] CUDA 实测**：RTX 3080 Ti 12GB 上 `cuda-check` / `resident-check` / 小模型
   `MFO_DEV_LAYERS=0/1` 对比通过；HIP/ROCm 第一批量已编译，尚未在 AMD 实卡验证。
-- **[2026.12] ROCm 实测（Radeon PRO W7900D 48GB，ROCm 7.2，gfx1100）**：1.7B
-  （d2048/32层/ff5632，batch8×seq256）**2435 tok/s**（3 步稳态，BF16 路径；FP32 基线 1591）。
-  关键适配：gfx1100 上 hipBLAS BF16→F32 仅 10.6T、BF16→BF16 67T，因此 BF16 GEMM/attention
-  先写 BF16 输出再转 F32；attention 反向从 13.6ms/层降到 5.16ms/层。
 - **[2026.12] GPU 真机验证**：AMD Radeon（Rusticl）`gpu-check` 全部 PASS；
   纯 GPU 训练 loss 与 CPU 一致。
 - **[2026.12] 开源**：仓库迁移至 GitHub，MIT License。
@@ -85,7 +87,7 @@ microforge 反其道而行：
 | **零依赖** | 只用 `std`：无 BLAS、无 OpenCL crate、无 autograd 库；GPU 驱动用 `dlopen`/`LoadLibrary` 手写 FFI |
 | **最差硬件优先** | 老旧 CPU、核显、无 AVX-512 的机器也能训练；所有 SIMD 路径运行时探测并自动回退 |
 | **全卡通用** | OpenCL 覆盖 AMD / NVIDIA / Intel；CUDA / HIP / MUSA 走原生 resident Transformer 训练；Ascend 仍为 MLP/OpenCL 回退 |
-| **精度优先** | f32 master 与逐位回归测试；MUSA ≥100M 参数默认 BF16 线性/attention，可用 `MFO_MUSA_BF16=0` 回退；CUDA/HIP 仍为 FP32 |
+| **精度优先** | f32 master 与逐位回归测试；MUSA ≥100M 参数默认 BF16 线性/attention（`MFO_MUSA_BF16=0` 回退）；HIP 默认 BF16（C=BF16 输出 + F32 转换，`MFO_HIP_BF16=0` 回退）；CUDA 仍为 FP32 |
 | **可部署** | 单文件 / 便携目录 / 自带 glibc 的 Linux 包，Windows 不需要 VC++ 运行库 |
 | **可理解** | 扁平的 `Vec<f32>` 参数 + 手写反向，没有魔法；一份代码同时是教学材料与训练器 |
 
@@ -99,7 +101,7 @@ microforge 反其道而行：
 | MLP | 多层全连接、MSE/交叉熵、SGD/Momentum、断点续训、微调、分布式数据并行 |
 | Transformer LM | RMSNorm + RoPE + Causal MHA + SwiGLU、KV Cache、f32 手写反向、tie embeddings、checkpoint resume |
 | 数据管线 | 字节级 BPE（流式采样训练）、MFTC u16/u32 分片、MinHash/LSH 去重、多线程预取、mmap 读取 |
-| GPU | OpenCL 旧路径（GEMM/SiLU/softmax/attention）；CUDA/HIP/MUSA 原生 resident Transformer（MUSA 含 BF16，CUDA/HIP 设备层已移植；CUDA 已上卡验证，HIP 仅编译）；Ascend 为 MLP/OpenCL 回退 |
+| GPU | OpenCL 旧路径（GEMM/SiLU/softmax/attention）；CUDA/HIP/MUSA 原生 resident Transformer（MUSA/HIP 含 BF16；CUDA 为 FP32 设备层；CUDA/HIP 均已上卡验证）；Ascend 为 MLP/OpenCL 回退 |
 | 推理 | 单条/批量推理、数据集评估、逐 token 流式对话 |
 | 导出 | llama 架构 GGUF（F32/F16、GPT-2 BPE tokenizer） |
 | 分布式 | 自研 TCP 协议、master 独占数据集、worker 训练、断点续训 |
@@ -264,7 +266,7 @@ MFO_TIME=1 mforge --no-admin lm-train ...
 | AMD / NVIDIA / Intel（核显与独显） | OpenCL（手写 FFI，运行时选平台/设备） | 旧通用路径；Transformer 训练可用 |
 | NVIDIA | CUDA Driver API + NVRTC + cuBLAS（`MFO_GPU_BACKEND=cuda`） | **原生 resident Transformer**；设备前/反向已移植并在 RTX 3080 Ti 小模型验证；线性/attention 仍 FP32，BF16 待移植 |
 | 摩尔线程 MUSA | MUSA Driver API + MTRTC + muBLAS（`MFO_GPU_BACKEND=musa`） | **原生 resident Transformer**；BF16 线性/attention；S4000 1.7B 实测 2100 tok/s |
-| AMD ROCm/HIP | HIP + hipBLAS（`MFO_GPU_BACKEND=hip`） | 原生 resident Transformer 第一批量已编译；**未在 AMD 实卡验证**；BF16 待移植 |
+| AMD ROCm/HIP | HIP + hipBLAS（`MFO_GPU_BACKEND=hip`） | **原生 resident Transformer + BF16**；Radeon PRO W7900D 48GB 实测 batch8 稳态约 3840 tok/s、batch16 稳态约 4335 tok/s；`MFO_HIP_BF16=0` 回退 FP32 |
 | 昇腾 Ascend | `libascendcl.so` + 预编译算子 | MLP/OpenCL 回退；尚无原生 resident Transformer 验证 |
 | CPU | AVX2/FMA，AVX-512（自校验后启用），NEON | 全功能，默认回退路径 |
 
@@ -523,19 +525,22 @@ microforge/
 
 ## 状态与局限
 
-本项目处于 **Pre-release**，以下边界请在评估/生产使用前确认：
+v2.0.0 已发布，项目仍在快速迭代；以下边界请在评估/生产使用前确认：
 
-- **性能目标未达成**：MUSA S4000 1.7B 当前 **2100 tok/s**（5 步平均），目标 5000 未达成；测得的
-  muBLAS BF16 峰值只有 57.2T，而 5000 需要约 50T 有效算力且几乎零非 GEMM 开销。详见下文
-  [5000 的差距](#5000-的差距与下一步)；自研 WMMA 5.77T、MUTLASS 最好 32.48T，均未超过 muBLAS。
+- **性能目标未达成**：MUSA S4000 1.7B 当前 **2100 tok/s**（5 步平均）；ROCm W7900D 当前
+  **batch8 稳态约 3840 tok/s、batch16 稳态约 4335 tok/s**；两者目标 5000 均未达成。MUSA 受
+  57.2T muBLAS BF16 峰值限制；ROCm 受 87T C16 GEMM 峰值和 attention/optimizer 非 GEMM 开销限制。
+  详见下文 [5000 的差距](#5000-的差距与下一步) 与 ROCm 实机验证；自研 WMMA 5.77T、MUTLASS
+  最好 32.48T，均未超过 muBLAS。
 - **后端能力不完全对等**：MUSA 有 BF16 线性/attention；CUDA 设备前/反向已移植并在 RTX 3080 Ti
   验证，但 BF16 GEMM/attention 与 BF16 权重写回尚未移植（当前 FP32）；ROCm/HIP 已在 W7900D 上
-  验证 BF16 路径（2435 tok/s，C=BF16 输出 + F32 转换）；Ascend 仍是 MLP/OpenCL 回退。Windows
-  只验证交叉编译，GPU 未实机跑。
+  验证 BF16 路径（batch8 稳态约 3840、batch16 稳态约 4335 tok/s，C=BF16 输出 + F32 转换）；
+  Ascend 仍是 MLP/OpenCL 回退。Windows 只验证交叉编译，GPU 未实机跑。
 - **显存/扩展性**：常驻路径把参数、梯度、Adam 状态和 FFN/attention 激活缓存都留在显存；1.7B
   需约 40GB 以上，12GB 卡只能做小模型验证。没有 activation checkpointing / CPU offload / ZeRO；
   分布式是最小数据并行，不支持张量/流水并行，且未与 GPU 常驻路径组合验证。
-- **数值/确定性**：MUSA 对 ≥100M 参数默认开启 BF16；`resident-check` 的 BF16 误差约
+- **数值/确定性**：MUSA 对 ≥100M 参数默认开启 BF16；HIP 默认 BF16（C=BF16 输出 + F32 转换），
+  1.7B batch8 loss 与 FP32 仅差 BF16 舍入级别（约 0.005 内）；`resident-check` BF16 误差约
   dloss 7.39e-4 / dgnorm 3.82e-3，f32 路径逐值一致。`gnorm` 的 `k_sumsq` 使用原子累加，
   求和顺序不固定，clip 细节存在微小运行间差异。`MFO_FUSE_ADAM=1` 更慢且 gnorm 有差异，不推荐。
 - **旧 OpenCL 路径边界**：老 GCN（如 Radeon R7/R9 一代）驱动长时间运行不稳定，程序会自动
@@ -544,9 +549,10 @@ microforge/
 - **模型/功能范围**：只覆盖 Transformer LM（RMSNorm / RoPE / 因果 MHA / SwiGLU），没有 LLaMA
   变体、MoE、预训练权重发布；f16/AMP 只做自检探测，没有默认接入训练；GGUF 的 IQ 量化是简化
   最近邻搜索，`IQ2_X` 实际落到 `IQ2_XS`。
-- **构建/文档**：v1.0.0 为 Pre-release，无 CI；Windows 交叉编译需手动补 `.toolchain/mingw-extra`
+- **构建/文档**：v2.0.0 为当前发布版，无 CI；Windows 交叉编译需手动补 `.toolchain/mingw-extra`
   的 `libgcc` 路径；Linux GPU 版依赖厂商驱动，musl 单文件固定 CPU-only。aarch64 本次未重建，
-  macOS 不支持。旧 CPU 基准不代表现代云硬件；本文性能数据以 S4000 / RTX 3080 Ti 实测为准。
+  macOS 不支持。旧 CPU 基准不代表现代云硬件；本文性能数据以 S4000 / RTX 3080 Ti / Radeon
+  PRO W7900D 实测为准。
 
 ## 路线图
 
@@ -557,11 +563,13 @@ microforge/
 - [x] OpenCL GPU 后端（AMD/NVIDIA/Intel）+ 真机自检
 - [x] CPU 线程池 / 融合反向 / 寄存器外积 / 内存带宽优化
 - [x] GPU 权重缓存 / 多 GEMM 批量入队 / 自动 CPU-GPU 切分
-- [x] CUDA / MUSA / HIP 的 resident Transformer 原生路径（MUSA 与 CUDA 已上卡；HIP 仅编译；
+- [x] CUDA / MUSA / HIP 的 resident Transformer 原生路径（MUSA / CUDA / HIP 均已上卡验证；
       Ascend 仍走 OpenCL/MLP）
 - [x] MUSA BF16 线性/attention + 设备前/反向 + 向量化 AdamW + sumsq cap
-- [ ] **同一硬件 10× 吞吐 / 5000 tok/s**（受 57T GEMM 峰值与非 GEMM 开销限制）
-- [ ] CUDA/HIP BF16 GEMM、packed attention 与 1.7B 显存内验证
+- [x] HIP/ROCm BF16 GEMM、packed attention、wb 写回、1.7B 实机验证（W7900D；batch16 稳态约 4335 tok/s）
+- [ ] **同一硬件 10× 吞吐 / 5000 tok/s**（MUSA 57T、ROCm 87T GEMM 峰值 + 非 GEMM 开销限制；
+      当前现实上限约 4300–4700）
+- [ ] CUDA BF16 GEMM/packed attention 与 1.7B 显存内验证
 - [ ] FlashAttention / 逐层 kernel 融合 / 更快的 gnorm 与 AdamW
 - [ ] 自研 SQMMA/TME 或可超过 57T 的 GEMM（WMMA/MUTLASS 原型已验证，尚未超过 muBLAS）
 - [ ] Ascend 原生 resident Transformer
@@ -688,16 +696,17 @@ MUSA 上的优化按后端拆分：
 
 | 优化 | MUSA | CUDA | ROCm/HIP |
 |---|---|---|---|
-| 设备前向/反向（层间 `dcur`、caches、设备 RMSNorm 反向） | 已启用 | 已移植，RTX 3080 Ti 小模型验证 | 已移植，未上 AMD 卡验证 |
-| 向量化 BF16 AdamW、sumsq cap=256 | 已启用 | 已移植，`resident-check` 验证 | 已移植，未上 AMD 卡验证 |
+| 设备前向/反向（层间 `dcur`、caches、设备 RMSNorm 反向） | 已启用 | 已移植，RTX 3080 Ti 小模型验证 | 已启用，W7900D 1.7B 验证 |
+| 向量化 BF16 AdamW、sumsq cap=256 | 已启用 | 已移植，`resident-check` 验证 | 已启用，W7900D 验证 |
 | 宿主 embedding 并行 | 已启用 | 已共享（optim.rs） | 已共享（optim.rs） |
 | BF16 GEMM | 已启用（C=f32） | 待移植（cuBLAS Ex） | 已启用（C=bf16 + F32 转换） |
 | BF16 packed attention + 转换缓存 | 已启用 | 待移植 | 已启用（W7900D 验证） |
 
 CUDA 的 BF16 GEMM/attention 还需要接 `cublasGemmEx`/`cublasGemmStridedBatchedEx`（以及新的
 BF16 权重副本、AdamW 写回 wb），目前 CUDA 仍为 FP32；HIP/ROCm 已完成 BF16 GEMM、packed
-attention、`wb` 与写回，并在 Radeon PRO W7900D 上验证。注意 gfx1100 上 `hipblasGemmEx` 的
-BF16→F32 输出很慢（约 10.6T），BF16→BF16 约 67T，因此 HIP 路径采用“BF16 输出 + F32 转换”；
+attention、`wb` 与写回，并在 Radeon PRO W7900D 上验证。gfx1100 上 `hipblasGemmEx` 的
+BF16→F32 输出很慢（2048³ 仅 10.6T、4096³ 约 11.2T），BF16→BF16 输出在 2048³/4096³ 分别为
+约 67T/87T，所以 HIP 采用“BF16 输出 + F32 转换”，并针对 NT/TN 布局做了前向权重转置 NN。
 `MFO_HIP_BF16=0` 可回退 FP32。
 
 `MFO_DEV_LAYERS=0` 可在三个后端上强制回退旧的逐层宿主路径；`MFO_DEV_FWD=0` 只回退前向。
@@ -719,7 +728,25 @@ BF16→F32 输出很慢（约 10.6T），BF16→BF16 约 67T，因此 HIP 路径
   设备层路径约快 15%（230ms vs 267ms 总时间）。
 - 12GB 显存无法跑 1.7B 常驻训练；下一步是在 3080 Ti 上做 BF16 GEMM/packed attention
   的 CUDA 移植与小规模验证（1.7B 需 ≥24/40GB 卡）。
-- HIP/ROCm 尚未在 AMD 实卡验证。
+### ROCm 实机验证（Radeon PRO W7900D 48GB，ROCm 7.2.4，gfx1100，2026-12-21）
+
+- 1.7B 模型：`d_model=2048 / heads=32 / layers=32 / d_ff=5632`，实际约 1.68B 参数，225 个常驻张量，
+  params+grads+Adam 约 19.83GB。
+- **batch8×seq256**（3 步）：`fwd≈150ms / bwd≈308ms / opt≈75ms`（gnorm≈20ms、devopt≈53.5ms），
+  step3 累计 **2731 tok/s**，稳态约 **3840 tok/s**；FP32 基线 3 步累计 1591 tok/s。
+  loss 序列 `8.821630 → 8.722692 → 8.572148`（FP32 对照 `8.822468 → 8.721880 → 8.576451`，
+  仅 BF16 舍入差异）。
+- **batch16×seq256**（2 步）：step2 累计 **3214 tok/s**，稳态约 **4335 tok/s**；显存约 94.4%，
+  是当前最快配置。
+- 微基准（2048³ / 4096³）：BF16→BF16 NN **67.2T / 87.0T**，TN **52.7T**（4096³）；BF16→F32 仅
+  10.6T / 11.2T；FP16→FP16 NN 68.7T / 94.1T；FP32 22.3T / 24.4T。PyTorch 4096³ BF16 为
+  82.9T、FP16 为 94.1T，说明 87T 已接近该机 BF16 实际峰值，**改善 GEMM 库的空间已很小**。
+- 当前**未达到 5000 tok/s**：batch16 需要 0.819s/step，实测约 0.945s；batch8 需要 0.410s/step，
+  实测约 0.533s。87T GEMM 下 41.2TFLOP/step 的理论下限约 0.474s，加上 optimizer≈75ms 后，
+  attention 的非 GEMM 开销需压到 <270ms；当前约 430–440ms。现实上限估计 **4300–4700 tok/s**。
+- 关键适配：BF16 GEMM/attention 先写 BF16 再转 F32；前向 `gemm_nt` 先转置权重走 NN；BF16 scores
+  直接进 softmax/ds 与 unpack；softmax/ds 每 block 8 行；norm gamma 每步一次上传；pack/unpack
+  向量化。`MFO_ATTN_PROFILE=1` 可打印 attention 子阶段耗时；`MFO_HIP_BF16=0` 回退 FP32。
 
 ## 冲 5000 tok/s：BF16 GEMM + 融合 AdamW（S4000）
 
