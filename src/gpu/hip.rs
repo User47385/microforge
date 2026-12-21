@@ -731,13 +731,24 @@ extern "C" __global__ void k_bf16_to_f32_add(const unsigned short* src, float* d
     }
 }
 extern "C" __global__ void k_bf16_transpose(const unsigned short* src, unsigned short* dst, int rows, int cols) {
-    long total = (long)rows * cols;
-    long idx = blockIdx.x * (long)blockDim.x + threadIdx.x;
-    long stride = (long)gridDim.x * blockDim.x;
-    for (; idx < total; idx += stride) {
-        int r = (int)(idx / cols);
-        int c = (int)(idx - (long)r * cols);
-        dst[(long)c * rows + r] = src[idx];
+    __shared__ unsigned short tile[32][33];
+    int tc = (cols + 31) / 32;
+    int tr = blockIdx.x / tc;
+    int tcol = blockIdx.x - tr * tc;
+    int r0 = tr * 32;
+    int c0 = tcol * 32;
+    int tx = threadIdx.x & 31;
+    int ty = threadIdx.x >> 5;
+    for (int j = ty; j < 32; j += 8) {
+        int r = r0 + j;
+        int c = c0 + tx;
+        tile[j][tx] = (r < rows && c < cols) ? src[(long)r * cols + c] : 0;
+    }
+    __syncthreads();
+    for (int j = ty; j < 32; j += 8) {
+        int r = r0 + tx;
+        int c = c0 + j;
+        if (r < rows && c < cols) dst[(long)c * rows + r] = tile[j][tx];
     }
 }
 extern "C" __global__ void k_adamw_bf16(float* p, float* g, unsigned short* m,
@@ -3710,9 +3721,9 @@ impl Ctx {
     }
 
     unsafe fn dev_transpose_bf16(&self, src: *mut c_void, dst: *mut c_void, rows: usize, cols: usize) -> Result<()> {
-        let total = rows * cols;
-        if total == 0 { return Ok(()); }
-        let grid = (((total as u64 + 255) / 256).min(4096)) as u32;
+        if rows == 0 || cols == 0 { return Ok(()); }
+        let tiles = ((rows + 31) / 32) * ((cols + 31) / 32);
+        let grid = tiles as u32;
         let mut sp = src;
         let mut dp = dst;
         let mut rr = rows as i32;
