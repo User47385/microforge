@@ -732,9 +732,8 @@ extern "C" __global__ void k_bf16_to_f32_add(const unsigned short* src, float* d
 }
 extern "C" __global__ void k_bf16_transpose(const unsigned short* src, unsigned short* dst, int rows, int cols) {
     __shared__ unsigned short tile[32][33];
-    int tc = (cols + 31) / 32;
-    int tr = blockIdx.x / tc;
-    int tcol = blockIdx.x - tr * tc;
+    int tr = blockIdx.y;
+    int tcol = blockIdx.x;
     int r0 = tr * 32;
     int c0 = tcol * 32;
     int tx = threadIdx.x & 31;
@@ -3722,8 +3721,11 @@ impl Ctx {
 
     unsafe fn dev_transpose_bf16(&self, src: *mut c_void, dst: *mut c_void, rows: usize, cols: usize) -> Result<()> {
         if rows == 0 || cols == 0 { return Ok(()); }
-        let tiles = ((rows + 31) / 32) * ((cols + 31) / 32);
-        let grid = tiles as u32;
+        if std::env::var_os("MFO_GPU_TRACE").is_some() {
+            eprintln!("[hip] bf16 transpose rows={rows} cols={cols}");
+        }
+        let tiles_c = ((cols + 31) / 32) as u32;
+        let tiles_r = ((rows + 31) / 32) as u32;
         let mut sp = src;
         let mut dp = dst;
         let mut rr = rows as i32;
@@ -3734,7 +3736,15 @@ impl Ctx {
             &mut rr as *mut i32 as *mut c_void,
             &mut cc as *mut i32 as *mut c_void,
         ];
-        self.launch_raw("k_bf16_transpose", &mut args, grid, 256)
+        let f = self.kernel("k_bf16_transpose")?;
+        let e = (self.rt.launch)(
+            f, tiles_c, tiles_r, 1, 256, 1, 1, 0,
+            std::ptr::null_mut(), args.as_mut_ptr(), std::ptr::null_mut(),
+        );
+        if e != HIP_OK {
+            return Err(Error::msg(format!("hip launch k_bf16_transpose 失败: {}", err(&self.rt, e))));
+        }
+        Ok(())
     }
 
     unsafe fn dev_bf16_to_f32_add(&self, src: *mut c_void, dst: *mut c_void, len: usize, add: bool) -> Result<()> {
