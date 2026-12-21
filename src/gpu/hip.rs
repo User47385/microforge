@@ -4439,10 +4439,16 @@ impl Ctx {
         b: usize, t: usize, _d: usize, nh: usize, hd: usize, scale: f32,
     ) -> Result<()> {
         let heads = b * nh;
+        let prof = std::env::var_os("MFO_ATTN_PROFILE").is_some();
+        let t0 = std::time::Instant::now();
         self.pack_heads_bf16(q, qh, b, t, nh, hd)?;
         self.pack_heads_bf16(k, kh, b, t, nh, hd)?;
         self.pack_heads_bf16(v, vh, b, t, nh, hd)?;
+        if prof { self.sync()?; }
+        let t1 = std::time::Instant::now();
         self.batched_gemm_bf16_c16(112, 111, t, t, hd, kh, hd, t * hd, qh, hd, t * hd, scores_bf, t, t * t, heads)?;
+        if prof { self.sync()?; }
+        let t2 = std::time::Instant::now();
         let mut sp = scores_bf;
         let mut pp = p_bf;
         let mut ti = t as i32;
@@ -4458,8 +4464,19 @@ impl Ctx {
             &mut rows as *mut i32 as *mut c_void,
         ];
         self.launch_raw("attn_softmax_bf16_scores_k", &mut args, ((heads * t + 7) / 8) as u32, 256)?;
+        if prof { self.sync()?; }
+        let t3 = std::time::Instant::now();
         self.batched_gemm_bf16_c16(111, 111, hd, t, t, vh, hd, t * hd, p_bf, t, t * t, tmp_bf, hd, t * hd, heads)?;
-        self.unpack_heads_bf16(tmp_bf, out, b, t, nh, hd)
+        if prof { self.sync()?; }
+        let t4 = std::time::Instant::now();
+        self.unpack_heads_bf16(tmp_bf, out, b, t, nh, hd)?;
+        if prof {
+            self.sync()?;
+            let t5 = std::time::Instant::now();
+            eprintln!("[attn-fwd] pack={:?} qk={:?} softmax={:?} pv={:?} unpack={:?} total={:?}",
+                t1-t0, t2-t1, t3-t2, t4-t3, t5-t4, t5-t0);
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4472,11 +4489,17 @@ impl Ctx {
         b: usize, t: usize, _d: usize, nh: usize, hd: usize, scale: f32,
     ) -> Result<()> {
         let heads = b * nh;
+        let prof = std::env::var_os("MFO_ATTN_PROFILE").is_some();
+        let t0 = std::time::Instant::now();
         self.pack_heads_bf16(q, qh, b, t, nh, hd)?;
         self.pack_heads_bf16(k, kh, b, t, nh, hd)?;
         self.pack_heads_bf16(v, vh, b, t, nh, hd)?;
         self.pack_heads_bf16(dctx, doh, b, t, nh, hd)?;
+        if prof { self.sync()?; }
+        let t1 = std::time::Instant::now();
         self.batched_gemm_bf16_c16(112, 111, t, t, hd, vh, hd, t * hd, doh, hd, t * hd, dprob_bf, t, t * t, heads)?;
+        if prof { self.sync()?; }
+        let t2 = std::time::Instant::now();
         let mut pp = p_bf;
         let mut dpp = dprob_bf;
         let mut dsp = ds_bf;
@@ -4494,12 +4517,21 @@ impl Ctx {
             &mut rows as *mut i32 as *mut c_void,
         ];
         self.launch_raw("attn_ds_bf16_scores_k", &mut args, ((heads * t + 7) / 8) as u32, 256)?;
+        if prof { self.sync()?; }
+        let t3 = std::time::Instant::now();
         self.batched_gemm_bf16_c16(111, 112, hd, t, t, doh, hd, t * hd, p_bf, t, t * t, tmp_bf, hd, t * hd, heads)?;
         self.unpack_heads_bf16(tmp_bf, dv, b, t, nh, hd)?;
         self.batched_gemm_bf16_c16(111, 111, hd, t, t, kh, hd, t * hd, ds_bf, t, t * t, tmp_bf, hd, t * hd, heads)?;
         self.unpack_heads_bf16(tmp_bf, dq, b, t, nh, hd)?;
         self.batched_gemm_bf16_c16(111, 112, hd, t, t, qh, hd, t * hd, ds_bf, t, t * t, tmp_bf, hd, t * hd, heads)?;
-        self.unpack_heads_bf16(tmp_bf, dk, b, t, nh, hd)
+        self.unpack_heads_bf16(tmp_bf, dk, b, t, nh, hd)?;
+        if prof {
+            self.sync()?;
+            let t4 = std::time::Instant::now();
+            eprintln!("[attn-bwd] pack={:?} dP={:?} ds={:?} dV/dQ/dK={:?} total={:?}",
+                t1-t0, t2-t1, t3-t2, t4-t3, t4-t0);
+        }
+        Ok(())
     }
 
     /// Attention forward with strided-batched hipBLAS SGEMM.
