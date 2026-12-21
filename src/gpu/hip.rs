@@ -850,6 +850,59 @@ extern "C" __global__ void unpack_heads_k(const float* src, float* dst, int B, i
         d[i] = src[((long)(b * NH + h) * T + t) * HD + hd];
     }
 }
+extern "C" __global__ void unpack_heads_bf16_k(const unsigned short* src, float* dst, int B, int T, int NH, int HD) {
+    long row = blockIdx.x;
+    if (row >= (long)B * T) return;
+    int b = (int)(row / T);
+    int t = (int)(row - (long)b * T);
+    int D = NH * HD;
+    float* d = dst + row * D;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        int h = i / HD;
+        int hd = i - h * HD;
+        d[i] = bf16_to_f32(src[((long)(b * NH + h) * T + t) * HD + hd]);
+    }
+}
+extern "C" __global__ void attn_softmax_bf16_scores_k(const unsigned short* s, unsigned short* p, int T, float scale, int pad) {
+    (void)pad;
+    int idx = blockIdx.x;
+    int tid = threadIdx.x;
+    int row = idx % T;
+    int bh = idx / T;
+    long base = ((long)bh * T + row) * T;
+    const unsigned short* sr = s + base;
+    unsigned short* pr = p + base;
+    __shared__ float red[256];
+    float mx = -1e30f;
+    for (int j = tid; j <= row; j += blockDim.x) mx = fmaxf(mx, bf16_to_f32(sr[j]) * scale);
+    mx = bmax(red, mx);
+    float sum = 0.f;
+    for (int j = tid; j <= row; j += blockDim.x) {
+        float e = __expf(bf16_to_f32(sr[j]) * scale - mx);
+        pr[j] = f2bf16(e);
+        sum += e;
+    }
+    float inv = 1.f / bsum(red, sum);
+    for (int j = tid; j < T; j += blockDim.x) {
+        pr[j] = (j <= row) ? f2bf16(__uint_as_float((unsigned)pr[j] << 16) * inv) : 0;
+    }
+}
+extern "C" __global__ void attn_ds_bf16_scores_k(const unsigned short* p, const unsigned short* dp, unsigned short* ds, int T,
+                                                 float scale, int pad) {
+    (void)pad;
+    int idx = blockIdx.x;
+    int tid = threadIdx.x;
+    int row = idx % T;
+    int bh = idx / T;
+    long base = ((long)bh * T + row) * T;
+    __shared__ float red[256];
+    float spdp = 0.f;
+    for (int j = tid; j <= row; j += blockDim.x) spdp += bf16_to_f32(p[base + j]) * bf16_to_f32(dp[base + j]);
+    spdp = bsum(red, spdp);
+    for (int j = tid; j < T; j += blockDim.x) {
+        ds[base + j] = (j <= row) ? f2bf16(bf16_to_f32(p[base + j]) * (bf16_to_f32(dp[base + j]) - spdp) * scale) : 0;
+    }
+}
 extern "C" __global__ void attn_softmax_k(const float* s, float* p, int T, float scale, int pad) {
     (void)pad;
     int idx = blockIdx.x;
@@ -4143,13 +4196,10 @@ struct AttnCache {
     qh: *mut c_void,
     kh: *mut c_void,
     vh: *mut c_void,
-    outh: *mut c_void,
     doh: *mut c_void,
-    dqh: *mut c_void,
-    dkh: *mut c_void,
-    dvh: *mut c_void,
     ds_bf: *mut c_void,
     tmp_bf: *mut c_void,
+    scores_bf: *mut c_void,
 }
 unsafe impl Send for AttnCache {}
 unsafe impl Sync for AttnCache {}
@@ -4206,13 +4256,10 @@ impl Ctx {
             qh: if attn_bf16 { self.alloc_bytes(b * t * d * 2)? } else { std::ptr::null_mut() },
             kh: if attn_bf16 { self.alloc_bytes(b * t * d * 2)? } else { std::ptr::null_mut() },
             vh: if attn_bf16 { self.alloc_bytes(b * t * d * 2)? } else { std::ptr::null_mut() },
-            outh: if attn_bf16 { self.alloc_f32(b * t * d)? } else { std::ptr::null_mut() },
             doh: if attn_bf16 { self.alloc_bytes(b * t * d * 2)? } else { std::ptr::null_mut() },
-            dqh: if attn_bf16 { self.alloc_f32(b * t * d)? } else { std::ptr::null_mut() },
-            dkh: if attn_bf16 { self.alloc_f32(b * t * d)? } else { std::ptr::null_mut() },
-            dvh: if attn_bf16 { self.alloc_f32(b * t * d)? } else { std::ptr::null_mut() },
             ds_bf: if attn_bf16 { self.alloc_bytes(b * nh * t * t * 2)? } else { std::ptr::null_mut() },
             tmp_bf: if attn_bf16 { self.alloc_bytes(tmp_elems * 2)? } else { std::ptr::null_mut() },
+            scores_bf: if attn_bf16 { self.alloc_bytes(b * nh * t * t * 2)? } else { std::ptr::null_mut() },
         });
         Ok(())
     }
@@ -4338,21 +4385,34 @@ impl Ctx {
         self.launch_raw("unpack_heads_k", &mut args, grid.max(1), 256)
     }
 
+    unsafe fn unpack_heads_bf16(&self, src: *mut c_void, dst: *mut c_void, b: usize, t: usize, nh: usize, hd: usize) -> Result<()> {
+        let grid = (b * t) as u32;
+        let (mut bi, mut ti, mut ni, mut hi) = (b as i32, t as i32, nh as i32, hd as i32);
+        let mut sp = src; let mut dp = dst;
+        let mut args: [*mut c_void; 6] = [
+            &mut sp as *mut *mut c_void as *mut c_void,
+            &mut dp as *mut *mut c_void as *mut c_void,
+            &mut bi as *mut i32 as *mut c_void,
+            &mut ti as *mut i32 as *mut c_void,
+            &mut ni as *mut i32 as *mut c_void,
+            &mut hi as *mut i32 as *mut c_void,
+        ];
+        self.launch_raw("unpack_heads_bf16_k", &mut args, grid.max(1), 256)
+    }
+
     #[allow(clippy::too_many_arguments)]
     unsafe fn attn_fwd_batched_bf16(
         &self, q: *mut c_void, k: *mut c_void, v: *mut c_void, out: *mut c_void,
-        p_bf: *mut c_void, scores: *mut c_void,
-        qh: *mut c_void, kh: *mut c_void, vh: *mut c_void, outh: *mut c_void,
-        tmp_bf: *mut c_void,
+        p_bf: *mut c_void, scores_bf: *mut c_void,
+        qh: *mut c_void, kh: *mut c_void, vh: *mut c_void, tmp_bf: *mut c_void,
         b: usize, t: usize, _d: usize, nh: usize, hd: usize, scale: f32,
     ) -> Result<()> {
         let heads = b * nh;
         self.pack_heads_bf16(q, qh, b, t, nh, hd)?;
         self.pack_heads_bf16(k, kh, b, t, nh, hd)?;
         self.pack_heads_bf16(v, vh, b, t, nh, hd)?;
-        self.batched_gemm_bf16_c16(112, 111, t, t, hd, kh, hd, t * hd, qh, hd, t * hd, tmp_bf, t, t * t, heads)?;
-        self.dev_bf16_to_f32_add(tmp_bf, scores, heads * t * t, false)?;
-        let mut sp = scores;
+        self.batched_gemm_bf16_c16(112, 111, t, t, hd, kh, hd, t * hd, qh, hd, t * hd, scores_bf, t, t * t, heads)?;
+        let mut sp = scores_bf;
         let mut pp = p_bf;
         let mut ti = t as i32;
         let mut sc = scale;
@@ -4364,20 +4424,18 @@ impl Ctx {
             &mut sc as *mut f32 as *mut c_void,
             &mut pad as *mut i32 as *mut c_void,
         ];
-        self.launch_raw("attn_softmax_bf16_k", &mut args, (heads * t) as u32, 128)?;
+        self.launch_raw("attn_softmax_bf16_scores_k", &mut args, (heads * t) as u32, 128)?;
         self.batched_gemm_bf16_c16(111, 111, hd, t, t, vh, hd, t * hd, p_bf, t, t * t, tmp_bf, hd, t * hd, heads)?;
-        self.dev_bf16_to_f32_add(tmp_bf, outh, b * t * hd * nh, false)?;
-        self.unpack_heads(outh, out, b, t, nh, hd)
+        self.unpack_heads_bf16(tmp_bf, out, b, t, nh, hd)
     }
 
     #[allow(clippy::too_many_arguments)]
     unsafe fn attn_bwd_batched_bf16(
         &self, q: *mut c_void, k: *mut c_void, v: *mut c_void, p_bf: *mut c_void,
         dctx: *mut c_void, dq: *mut c_void, dk: *mut c_void, dv: *mut c_void,
-        dprob: *mut c_void, ds_bf: *mut c_void,
+        dprob_bf: *mut c_void, ds_bf: *mut c_void,
         qh: *mut c_void, kh: *mut c_void, vh: *mut c_void,
-        doh: *mut c_void, dqh: *mut c_void, dkh: *mut c_void, dvh: *mut c_void,
-        tmp_bf: *mut c_void,
+        doh: *mut c_void, tmp_bf: *mut c_void,
         b: usize, t: usize, _d: usize, nh: usize, hd: usize, scale: f32,
     ) -> Result<()> {
         let heads = b * nh;
@@ -4385,10 +4443,9 @@ impl Ctx {
         self.pack_heads_bf16(k, kh, b, t, nh, hd)?;
         self.pack_heads_bf16(v, vh, b, t, nh, hd)?;
         self.pack_heads_bf16(dctx, doh, b, t, nh, hd)?;
-        self.batched_gemm_bf16_c16(112, 111, t, t, hd, vh, hd, t * hd, doh, hd, t * hd, tmp_bf, t, t * t, heads)?;
-        self.dev_bf16_to_f32_add(tmp_bf, dprob, heads * t * t, false)?;
+        self.batched_gemm_bf16_c16(112, 111, t, t, hd, vh, hd, t * hd, doh, hd, t * hd, dprob_bf, t, t * t, heads)?;
         let mut pp = p_bf;
-        let mut dpp = dprob;
+        let mut dpp = dprob_bf;
         let mut dsp = ds_bf;
         let mut ti = t as i32;
         let mut sc = scale;
@@ -4401,17 +4458,13 @@ impl Ctx {
             &mut sc as *mut f32 as *mut c_void,
             &mut pad as *mut i32 as *mut c_void,
         ];
-        self.launch_raw("attn_ds_bf16_k", &mut args, (heads * t) as u32, 128)?;
-        let vec_elems = b * t * hd * nh;
+        self.launch_raw("attn_ds_bf16_scores_k", &mut args, (heads * t) as u32, 128)?;
         self.batched_gemm_bf16_c16(111, 112, hd, t, t, doh, hd, t * hd, p_bf, t, t * t, tmp_bf, hd, t * hd, heads)?;
-        self.dev_bf16_to_f32_add(tmp_bf, dvh, vec_elems, false)?;
+        self.unpack_heads_bf16(tmp_bf, dv, b, t, nh, hd)?;
         self.batched_gemm_bf16_c16(111, 111, hd, t, t, kh, hd, t * hd, ds_bf, t, t * t, tmp_bf, hd, t * hd, heads)?;
-        self.dev_bf16_to_f32_add(tmp_bf, dqh, vec_elems, false)?;
+        self.unpack_heads_bf16(tmp_bf, dq, b, t, nh, hd)?;
         self.batched_gemm_bf16_c16(111, 112, hd, t, t, qh, hd, t * hd, ds_bf, t, t * t, tmp_bf, hd, t * hd, heads)?;
-        self.dev_bf16_to_f32_add(tmp_bf, dkh, vec_elems, false)?;
-        self.unpack_heads(dqh, dq, b, t, nh, hd)?;
-        self.unpack_heads(dkh, dk, b, t, nh, hd)?;
-        self.unpack_heads(dvh, dv, b, t, nh, hd)
+        self.unpack_heads_bf16(tmp_bf, dk, b, t, nh, hd)
     }
 
     /// Attention forward with strided-batched hipBLAS SGEMM.
@@ -4593,8 +4646,8 @@ pub(crate) fn attention_forward_resident(
             let scale = 1.0f32 / (hd as f32).sqrt();
             if cc.attn_bf16 {
                 c.attn_fwd_batched_bf16(
-                    lay.q, lay.kv_k, lay.kv_v, lay.ctx, lay.p_bf, cc.probs,
-                    cc.qh, cc.kh, cc.vh, cc.outh, cc.tmp_bf,
+                    lay.q, lay.kv_k, lay.kv_v, lay.ctx, lay.p_bf, cc.scores_bf,
+                    cc.qh, cc.kh, cc.vh, cc.tmp_bf,
                     b, t, d, nh, hd, scale,
                 )?;
             } else if cc.batched {
@@ -4678,8 +4731,8 @@ pub(crate) fn attention_backward_resident(
             if cc.attn_bf16 {
                 c.attn_bwd_batched_bf16(
                     lay.q, lay.kv_k, lay.kv_v, lay.p_bf,
-                    cc.dctx, cc.dq, cc.dk, cc.dv, cc.probs, cc.ds_bf,
-                    cc.qh, cc.kh, cc.vh, cc.doh, cc.dqh, cc.dkh, cc.dvh, cc.tmp_bf,
+                    cc.dctx, cc.dq, cc.dk, cc.dv, cc.scores_bf, cc.ds_bf,
+                    cc.qh, cc.kh, cc.vh, cc.doh, cc.tmp_bf,
                     b, t, d, nh, hd, scale,
                 )?;
             } else if cc.batched {
@@ -4877,8 +4930,8 @@ pub(crate) fn forward_layers_device_hip(
                     let scale = 1.0f32 / (hd as f32).sqrt();
                     if ac.attn_bf16 {
                         c.attn_fwd_batched_bf16(
-                            al.q, al.kv_k, al.kv_v, al.ctx, al.p_bf, ac.probs,
-                            ac.qh, ac.kh, ac.vh, ac.outh, ac.tmp_bf,
+                            al.q, al.kv_k, al.kv_v, al.ctx, al.p_bf, ac.scores_bf,
+                            ac.qh, ac.kh, ac.vh, ac.tmp_bf,
                             b, t, d, nh, hd, scale,
                         )?;
                     } else if ac.batched {
@@ -5112,8 +5165,8 @@ pub(crate) fn backward_layers_device_hip(
                     if ac.attn_bf16 {
                         c.attn_bwd_batched_bf16(
                             lay.q, lay.kv_k, lay.kv_v, lay.p_bf,
-                            ac.dctx, ac.dq, ac.dk, ac.dv, ac.probs, ac.ds_bf,
-                            ac.qh, ac.kh, ac.vh, ac.doh, ac.dqh, ac.dkh, ac.dvh, ac.tmp_bf,
+                            ac.dctx, ac.dq, ac.dk, ac.dv, ac.scores_bf, ac.ds_bf,
+                            ac.qh, ac.kh, ac.vh, ac.doh, ac.tmp_bf,
                             b, t, d, nh, hd, scale,
                         )?;
                     } else if ac.batched {
