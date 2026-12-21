@@ -747,7 +747,7 @@ extern "C" __global__ void k_bf16_transpose(const unsigned short* src, unsigned 
     for (int j = ty; j < 32; j += 8) {
         int r = r0 + tx;
         int c = c0 + j;
-        if (r < rows && c < cols) dst[(long)c * rows + r] = tile[j][tx];
+        if (r < rows && c < cols) dst[(long)c * rows + r] = tile[tx][j];
     }
 }
 extern "C" __global__ void k_adamw_bf16(float* p, float* g, unsigned short* m,
