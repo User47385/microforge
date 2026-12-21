@@ -831,10 +831,23 @@ extern "C" __global__ void pack_heads_bf16_k(const float* src, unsigned short* d
     int t = (int)(row - (long)b * T);
     int D = NH * HD;
     const float* s = src + row * D;
-    for (int i = threadIdx.x; i < D; i += blockDim.x) {
-        int h = i / HD;
-        int hd = i - h * HD;
-        dst[((long)(b * NH + h) * T + t) * HD + hd] = f2bf16(s[i]);
+    if ((D & 3) == 0 && (HD & 3) == 0) {
+        for (int i = threadIdx.x * 4; i < D; i += blockDim.x * 4) {
+            float4 v = *(const float4*)(s + i);
+            int h = i / HD;
+            int hd = i - h * HD;
+            unsigned long long q = (unsigned long long)f2bf16(v.x)
+                | ((unsigned long long)f2bf16(v.y) << 16)
+                | ((unsigned long long)f2bf16(v.z) << 32)
+                | ((unsigned long long)f2bf16(v.w) << 48);
+            *(unsigned long long*)(dst + ((long)(b * NH + h) * T + t) * HD + hd) = q;
+        }
+    } else {
+        for (int i = threadIdx.x; i < D; i += blockDim.x) {
+            int h = i / HD;
+            int hd = i - h * HD;
+            dst[((long)(b * NH + h) * T + t) * HD + hd] = f2bf16(s[i]);
+        }
     }
 }
 extern "C" __global__ void unpack_heads_k(const float* src, float* dst, int B, int T, int NH, int HD) {
@@ -857,10 +870,24 @@ extern "C" __global__ void unpack_heads_bf16_k(const unsigned short* src, float*
     int t = (int)(row - (long)b * T);
     int D = NH * HD;
     float* d = dst + row * D;
-    for (int i = threadIdx.x; i < D; i += blockDim.x) {
-        int h = i / HD;
-        int hd = i - h * HD;
-        d[i] = bf16_to_f32(src[((long)(b * NH + h) * T + t) * HD + hd]);
+    if ((D & 3) == 0 && (HD & 3) == 0) {
+        for (int i = threadIdx.x * 4; i < D; i += blockDim.x * 4) {
+            int h = i / HD;
+            int hd = i - h * HD;
+            unsigned long long q = *(const unsigned long long*)(src + ((long)(b * NH + h) * T + t) * HD + hd);
+            float4 v;
+            v.x = bf16_to_f32((unsigned short)(q & 0xffffu));
+            v.y = bf16_to_f32((unsigned short)((q >> 16) & 0xffffu));
+            v.z = bf16_to_f32((unsigned short)((q >> 32) & 0xffffu));
+            v.w = bf16_to_f32((unsigned short)((q >> 48) & 0xffffu));
+            *(float4*)(d + i) = v;
+        }
+    } else {
+        for (int i = threadIdx.x; i < D; i += blockDim.x) {
+            int h = i / HD;
+            int hd = i - h * HD;
+            d[i] = bf16_to_f32(src[((long)(b * NH + h) * T + t) * HD + hd]);
+        }
     }
 }
 extern "C" __global__ void attn_softmax_bf16_scores_k(const unsigned short* s, unsigned short* p, int T, float scale, int pad, int rows) {
