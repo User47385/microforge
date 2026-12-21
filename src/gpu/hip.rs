@@ -722,6 +722,14 @@ extern "C" __global__ void k_f32_to_bf16(const float* src, unsigned short* dst, 
         dst[j] = f2bf16(src[j]);
     }
 }
+extern "C" __global__ void k_bf16_to_f32_add(const unsigned short* src, float* dst, long n, int add) {
+    long i = blockIdx.x * (long)blockDim.x + threadIdx.x;
+    long stride = (long)gridDim.x * blockDim.x;
+    for (; i < n; i += stride) {
+        float v = bf16_to_f32(src[i]);
+        dst[i] = add ? dst[i] + v : v;
+    }
+}
 extern "C" __global__ void k_adamw_bf16(float* p, float* g, unsigned short* m,
                                         unsigned short* v, unsigned short* wb, long n,
                                         float lr, float wd, float b1, float b2,
@@ -1316,6 +1324,69 @@ impl Ctx {
             return Some(false);
         }
         Some(true)
+    }
+
+    /// BF16 GEMM with BF16 output.  On gfx1100 hipBLAS's BF16->F32 path is
+    /// ~6x slower than BF16->BF16 (10.6T vs 67T), so callers convert to F32.
+    unsafe fn blas_gemm_bf16_c16(
+        &self, kind: &'static str, m: usize, n: usize, k: usize,
+        pa: *mut c_void, pb: *mut c_void, pc: *mut c_void,
+    ) -> Option<bool> {
+        let blas = self.blas.as_ref()?;
+        let ex = blas.gemm_ex?;
+        let (op_a, op_b, lda, ldb, ap, bp) = match kind {
+            "gemm_nt" => (112i32, 111i32, k, k, pb, pa),
+            "gemm_nn" => (111i32, 111i32, n, k, pb, pa),
+            "gemm_tn" => (111i32, 112i32, n, m, pb, pa),
+            _ => return Some(false),
+        };
+        let alpha = 1.0f32;
+        let beta = 0.0f32;
+        let t0 = std::time::Instant::now();
+        let st = ex(
+            blas.handle, op_a, op_b, n as i32, m as i32, k as i32,
+            &alpha as *const f32 as *const c_void,
+            ap as *const c_void, 14, lda as i32,
+            bp as *const c_void, 14, ldb as i32,
+            &beta as *const f32 as *const c_void,
+            pc, 14, n as i32, 2, 160,
+        );
+        if std::env::var_os("MFO_GPU_TRACE").is_some() {
+            eprintln!("[hip] gemm_ex(BF16->BF16) {kind} m={m} n={n} k={k} status={st} {:?}", t0.elapsed());
+        }
+        if st != 0 {
+            eprintln!("[hip] hipBLAS gemm_ex(BF16->BF16) {kind} m={m} n={n} k={k} 失败 status={st}");
+            return Some(false);
+        }
+        Some(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn batched_gemm_bf16_c16(
+        &self, op_a: i32, op_b: i32, m: usize, n: usize, k: usize,
+        a: *mut c_void, lda: usize, stride_a: usize,
+        b: *mut c_void, ldb: usize, stride_b: usize,
+        c: *mut c_void, ldc: usize, stride_c: usize, batch: usize,
+    ) -> Result<()> {
+        let blas = self.blas.as_ref().ok_or_else(|| Error::msg("HIP hipBLAS 未初始化"))?;
+        let f = blas.batched_ex.ok_or_else(|| Error::msg("HIP hipBLAS 无 batched Ex"))?;
+        let alpha = 1.0f32;
+        let beta = 0.0f32;
+        let st = f(
+            blas.handle, op_a, op_b, m as i32, n as i32, k as i32,
+            &alpha as *const f32 as *const c_void,
+            a as *const c_void, 14, lda as i32, stride_a as i64,
+            b as *const c_void, 14, ldb as i32, stride_b as i64,
+            &beta as *const f32 as *const c_void,
+            c as *mut c_void, 14, ldc as i32, stride_c as i64,
+            batch as i32, 2, 160,
+        );
+        if st != 0 {
+            return Err(Error::msg(format!(
+                "hipBLAS batched BF16->BF16 失败 status={st} op=({op_a},{op_b}) m={m} n={n} k={k} lda={lda} ldb={ldb} ldc={ldc} batch={batch}"
+            )));
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3578,9 +3649,16 @@ impl Ctx {
             } else {
                 self.bf16_cached(b, k * n)?
             };
-            if let Some(true) = self.blas_gemm_bf16(kind, m, n, k, ab, bb, c, add) {
-                return Ok(());
+            // On gfx1100 hipBLAS BF16->F32 is ~6x slower than BF16->BF16
+            // (10.6T vs 67T): compute into BF16 scratch, then convert/add to F32.
+            let out_elems = m * n;
+            let tmp = self.buffer(out_elems * 2)?;
+            if let Some(true) = self.blas_gemm_bf16_c16(kind, m, n, k, ab, bb, tmp) {
+                let r = self.dev_bf16_to_f32_add(tmp, c, out_elems, add);
+                self.release(tmp, out_elems * 2);
+                return r;
             }
+            self.release(tmp, out_elems * 2);
             // BF16 unsupported/failed: fall through to the FP32 path.
         }
         self.enqueue(kind, m, n, k, a, b, c, add)
@@ -3597,6 +3675,21 @@ impl Ctx {
             &mut n as *mut i64 as *mut c_void,
         ];
         self.launch_raw("k_f32_to_bf16", &mut args, grid, 256)
+    }
+
+    unsafe fn dev_bf16_to_f32_add(&self, src: *mut c_void, dst: *mut c_void, len: usize, add: bool) -> Result<()> {
+        let grid = ((((len as u64 + 3) / 4) + 255) / 256).min(4096) as u32;
+        let mut sp = src;
+        let mut dp = dst;
+        let mut n = len as i64;
+        let mut addi = i32::from(add);
+        let mut args: [*mut c_void; 4] = [
+            &mut sp as *mut *mut c_void as *mut c_void,
+            &mut dp as *mut *mut c_void as *mut c_void,
+            &mut n as *mut i64 as *mut c_void,
+            &mut addi as *mut i32 as *mut c_void,
+        ];
+        self.launch_raw("k_bf16_to_f32_add", &mut args, grid, 256)
     }
 
     unsafe fn bf16_cached(&self, src: *mut c_void, len: usize) -> Result<*mut c_void> {
@@ -3910,6 +4003,7 @@ struct AttnCache {
     dkh: *mut c_void,
     dvh: *mut c_void,
     ds_bf: *mut c_void,
+    tmp_bf: *mut c_void,
 }
 unsafe impl Send for AttnCache {}
 unsafe impl Sync for AttnCache {}
@@ -3949,6 +4043,7 @@ impl Ctx {
         }
         let probs_half = !batched && t >= 128 && std::env::var_os("MFO_ATTN_FP32").is_none();
         let mat_elems = b * nh * t * t;
+        let tmp_elems = mat_elems.max(b * t * d);
         let mat_bytes = mat_elems * if probs_half { 2 } else { 4 };
         *g = Some(AttnCache {
             b, t, cap, d, nh, hd, layers: v,
@@ -3971,6 +4066,7 @@ impl Ctx {
             dkh: if attn_bf16 { self.alloc_f32(b * t * d)? } else { std::ptr::null_mut() },
             dvh: if attn_bf16 { self.alloc_f32(b * t * d)? } else { std::ptr::null_mut() },
             ds_bf: if attn_bf16 { self.alloc_bytes(b * nh * t * t * 2)? } else { std::ptr::null_mut() },
+            tmp_bf: if attn_bf16 { self.alloc_bytes(tmp_elems * 2)? } else { std::ptr::null_mut() },
         });
         Ok(())
     }
@@ -4101,13 +4197,15 @@ impl Ctx {
         &self, q: *mut c_void, k: *mut c_void, v: *mut c_void, out: *mut c_void,
         p_bf: *mut c_void, scores: *mut c_void,
         qh: *mut c_void, kh: *mut c_void, vh: *mut c_void, outh: *mut c_void,
+        tmp_bf: *mut c_void,
         b: usize, t: usize, _d: usize, nh: usize, hd: usize, scale: f32,
     ) -> Result<()> {
         let heads = b * nh;
         self.pack_heads_bf16(q, qh, b, t, nh, hd)?;
         self.pack_heads_bf16(k, kh, b, t, nh, hd)?;
         self.pack_heads_bf16(v, vh, b, t, nh, hd)?;
-        self.batched_gemm_bf16(112, 111, t, t, hd, kh, hd, t * hd, qh, hd, t * hd, scores, t, t * t, heads)?;
+        self.batched_gemm_bf16_c16(112, 111, t, t, hd, kh, hd, t * hd, qh, hd, t * hd, tmp_bf, t, t * t, heads)?;
+        self.dev_bf16_to_f32_add(tmp_bf, scores, heads * t * t, false)?;
         let mut sp = scores;
         let mut pp = p_bf;
         let mut ti = t as i32;
@@ -4121,7 +4219,8 @@ impl Ctx {
             &mut pad as *mut i32 as *mut c_void,
         ];
         self.launch_raw("attn_softmax_bf16_k", &mut args, (heads * t) as u32, 128)?;
-        self.batched_gemm_bf16(111, 111, hd, t, t, vh, hd, t * hd, p_bf, t, t * t, outh, hd, t * hd, heads)?;
+        self.batched_gemm_bf16_c16(111, 111, hd, t, t, vh, hd, t * hd, p_bf, t, t * t, tmp_bf, hd, t * hd, heads)?;
+        self.dev_bf16_to_f32_add(tmp_bf, outh, b * t * hd * nh, false)?;
         self.unpack_heads(outh, out, b, t, nh, hd)
     }
 
@@ -4132,6 +4231,7 @@ impl Ctx {
         dprob: *mut c_void, ds_bf: *mut c_void,
         qh: *mut c_void, kh: *mut c_void, vh: *mut c_void,
         doh: *mut c_void, dqh: *mut c_void, dkh: *mut c_void, dvh: *mut c_void,
+        tmp_bf: *mut c_void,
         b: usize, t: usize, _d: usize, nh: usize, hd: usize, scale: f32,
     ) -> Result<()> {
         let heads = b * nh;
@@ -4139,7 +4239,8 @@ impl Ctx {
         self.pack_heads_bf16(k, kh, b, t, nh, hd)?;
         self.pack_heads_bf16(v, vh, b, t, nh, hd)?;
         self.pack_heads_bf16(dctx, doh, b, t, nh, hd)?;
-        self.batched_gemm_bf16(112, 111, t, t, hd, vh, hd, t * hd, doh, hd, t * hd, dprob, t, t * t, heads)?;
+        self.batched_gemm_bf16_c16(112, 111, t, t, hd, vh, hd, t * hd, doh, hd, t * hd, tmp_bf, t, t * t, heads)?;
+        self.dev_bf16_to_f32_add(tmp_bf, dprob, heads * t * t, false)?;
         let mut pp = p_bf;
         let mut dpp = dprob;
         let mut dsp = ds_bf;
@@ -4155,9 +4256,13 @@ impl Ctx {
             &mut pad as *mut i32 as *mut c_void,
         ];
         self.launch_raw("attn_ds_bf16_k", &mut args, (heads * t) as u32, 128)?;
-        self.batched_gemm_bf16(111, 112, hd, t, t, doh, hd, t * hd, p_bf, t, t * t, dvh, hd, t * hd, heads)?;
-        self.batched_gemm_bf16(111, 111, hd, t, t, kh, hd, t * hd, ds_bf, t, t * t, dqh, hd, t * hd, heads)?;
-        self.batched_gemm_bf16(111, 112, hd, t, t, qh, hd, t * hd, ds_bf, t, t * t, dkh, hd, t * hd, heads)?;
+        let vec_elems = b * t * hd * nh;
+        self.batched_gemm_bf16_c16(111, 112, hd, t, t, doh, hd, t * hd, p_bf, t, t * t, tmp_bf, hd, t * hd, heads)?;
+        self.dev_bf16_to_f32_add(tmp_bf, dvh, vec_elems, false)?;
+        self.batched_gemm_bf16_c16(111, 111, hd, t, t, kh, hd, t * hd, ds_bf, t, t * t, tmp_bf, hd, t * hd, heads)?;
+        self.dev_bf16_to_f32_add(tmp_bf, dqh, vec_elems, false)?;
+        self.batched_gemm_bf16_c16(111, 112, hd, t, t, qh, hd, t * hd, ds_bf, t, t * t, tmp_bf, hd, t * hd, heads)?;
+        self.dev_bf16_to_f32_add(tmp_bf, dkh, vec_elems, false)?;
         self.unpack_heads(dqh, dq, b, t, nh, hd)?;
         self.unpack_heads(dkh, dk, b, t, nh, hd)?;
         self.unpack_heads(dvh, dv, b, t, nh, hd)
@@ -4343,7 +4448,7 @@ pub(crate) fn attention_forward_resident(
             if cc.attn_bf16 {
                 c.attn_fwd_batched_bf16(
                     lay.q, lay.kv_k, lay.kv_v, lay.ctx, lay.p_bf, cc.probs,
-                    cc.qh, cc.kh, cc.vh, cc.outh,
+                    cc.qh, cc.kh, cc.vh, cc.outh, cc.tmp_bf,
                     b, t, d, nh, hd, scale,
                 )?;
             } else if cc.batched {
@@ -4428,7 +4533,7 @@ pub(crate) fn attention_backward_resident(
                 c.attn_bwd_batched_bf16(
                     lay.q, lay.kv_k, lay.kv_v, lay.p_bf,
                     cc.dctx, cc.dq, cc.dk, cc.dv, cc.probs, cc.ds_bf,
-                    cc.qh, cc.kh, cc.vh, cc.doh, cc.dqh, cc.dkh, cc.dvh,
+                    cc.qh, cc.kh, cc.vh, cc.doh, cc.dqh, cc.dkh, cc.dvh, cc.tmp_bf,
                     b, t, d, nh, hd, scale,
                 )?;
             } else if cc.batched {
@@ -4627,7 +4732,7 @@ pub(crate) fn forward_layers_device_hip(
                     if ac.attn_bf16 {
                         c.attn_fwd_batched_bf16(
                             al.q, al.kv_k, al.kv_v, al.ctx, al.p_bf, ac.probs,
-                            ac.qh, ac.kh, ac.vh, ac.outh,
+                            ac.qh, ac.kh, ac.vh, ac.outh, ac.tmp_bf,
                             b, t, d, nh, hd, scale,
                         )?;
                     } else if ac.batched {
@@ -4862,7 +4967,7 @@ pub(crate) fn backward_layers_device_hip(
                         c.attn_bwd_batched_bf16(
                             lay.q, lay.kv_k, lay.kv_v, lay.p_bf,
                             ac.dctx, ac.dq, ac.dk, ac.dv, ac.probs, ac.ds_bf,
-                            ac.qh, ac.kh, ac.vh, ac.doh, ac.dqh, ac.dkh, ac.dvh,
+                            ac.qh, ac.kh, ac.vh, ac.doh, ac.dqh, ac.dkh, ac.dvh, ac.tmp_bf,
                             b, t, d, nh, hd, scale,
                         )?;
                     } else if ac.batched {
