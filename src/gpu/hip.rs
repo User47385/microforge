@@ -3813,7 +3813,7 @@ impl Ctx {
         let cap: u64 = std::env::var("MFO_SUMSQ_BLOCKS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(1024)
+            .unwrap_or(256)
             .clamp(1, 65536);
         let grid = ((((len as u64 + 3) / 4) + 255) / 256).min(cap) as u32;
         let mut gp = g;
