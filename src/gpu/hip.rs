@@ -750,6 +750,26 @@ extern "C" __global__ void k_bf16_transpose(const unsigned short* src, unsigned 
         if (r < rows && c < cols) dst[(long)c * rows + r] = tile[tx][j];
     }
 }
+extern "C" __global__ void k_f32_to_bf16_transpose(const float* src, unsigned short* dst, int rows, int cols) {
+    __shared__ float tile[32][33];
+    int tr = blockIdx.y;
+    int tcol = blockIdx.x;
+    int r0 = tr * 32;
+    int c0 = tcol * 32;
+    int tx = threadIdx.x & 31;
+    int ty = threadIdx.x >> 5;
+    for (int j = ty; j < 32; j += 8) {
+        int r = r0 + j;
+        int c = c0 + tx;
+        tile[j][tx] = (r < rows && c < cols) ? src[(long)r * cols + c] : 0.f;
+    }
+    __syncthreads();
+    for (int j = ty; j < 32; j += 8) {
+        int r = r0 + tx;
+        int c = c0 + j;
+        if (r < rows && c < cols) dst[(long)c * rows + r] = f2bf16(tile[tx][j]);
+    }
+}
 extern "C" __global__ void k_adamw_bf16(float* p, float* g, unsigned short* m,
                                         unsigned short* v, unsigned short* wb, long n,
                                         float lr, float wd, float b1, float b2,
@@ -3747,6 +3767,62 @@ impl Ctx {
         Ok(())
     }
 
+    /// dW = A^T * B, where A/B are [n, d] f32 and the result is [d, d].
+    /// Attention dW shapes are square 2048x2048; on gfx1100 NT is much slower
+    /// than NN, so transpose A to BF16 [d, n] and run a BF16->BF16 NN GEMM.
+    unsafe fn gemm_dw_nn(
+        &self,
+        a: *mut c_void, b: *mut c_void, c: *mut c_void,
+        n: usize, d: usize,
+    ) -> Result<()> {
+        if !bf16_active() {
+            return self.gemm_dev3_async("gemm_tn", d, d, n, a, b, c, false);
+        }
+        let at = self.buffer(d * n * 2)?;
+        if let Err(e) = self.dev_transpose_f32_to_bf16(a, at, n, d) {
+            self.release(at, d * n * 2);
+            return Err(e);
+        }
+        let bt = self.bf16_cached(b, n * d)?;
+        let tmp = self.buffer(d * d * 2)?;
+        let r = if let Some(true) = self.blas_gemm_bf16_c16("gemm_nn", d, d, n, at, bt, tmp) {
+            self.dev_bf16_to_f32_add(tmp, c, d * d, false)
+        } else {
+            self.gemm_dev3_async("gemm_tn", d, d, n, a, b, c, false)
+        };
+        self.release(tmp, d * d * 2);
+        self.release(at, d * n * 2);
+        r
+    }
+
+    unsafe fn dev_transpose_f32_to_bf16(&self, src: *mut c_void, dst: *mut c_void, rows: usize, cols: usize) -> Result<()> {
+        if rows == 0 || cols == 0 { return Ok(()); }
+        if std::env::var_os("MFO_GPU_TRACE").is_some() {
+            eprintln!("[hip] f32->bf16 transpose rows={rows} cols={cols}");
+        }
+        let tiles_c = ((cols + 31) / 32) as u32;
+        let tiles_r = ((rows + 31) / 32) as u32;
+        let mut sp = src;
+        let mut dp = dst;
+        let mut rr = rows as i32;
+        let mut cc = cols as i32;
+        let mut args: [*mut c_void; 4] = [
+            &mut sp as *mut *mut c_void as *mut c_void,
+            &mut dp as *mut *mut c_void as *mut c_void,
+            &mut rr as *mut i32 as *mut c_void,
+            &mut cc as *mut i32 as *mut c_void,
+        ];
+        let f = self.kernel("k_f32_to_bf16_transpose")?;
+        let e = (self.rt.launch)(
+            f, tiles_c, tiles_r, 1, 256, 1, 1, 0,
+            std::ptr::null_mut(), args.as_mut_ptr(), std::ptr::null_mut(),
+        );
+        if e != HIP_OK {
+            return Err(Error::msg(format!("hip launch k_f32_to_bf16_transpose 失败: {}", err(&self.rt, e))));
+        }
+        Ok(())
+    }
+
     unsafe fn dev_bf16_to_f32_add(&self, src: *mut c_void, dst: *mut c_void, len: usize, add: bool) -> Result<()> {
         let grid = ((((len as u64 + 3) / 4) + 255) / 256).min(4096) as u32;
         let mut sp = src;
@@ -4595,7 +4671,7 @@ pub(crate) fn attention_backward_resident(
             c.up(cob, cos)?;
             c.up(sib, sin)?;
             // dWo = d_xmid^T · ctx
-            c.gemm_dev3_async("gemm_tn", d, d, n, dd, lay.ctx, god, false)?;
+            c.gemm_dw_nn(dd, lay.ctx, god, n, d)?;
             // d_ctx = d_xmid · Wo^T
             c.gemm_dev3_async("gemm_nn", n, d, d, dd, od, cc.dctx, false)?;
             let scale = 1.0f32 / (hd as f32).sqrt();
@@ -4621,9 +4697,9 @@ pub(crate) fn attention_backward_resident(
             }
             c.rope_dev(cc.dq, cc.dk, cob, sib, n, t, nh, hd / 2, d, true)?;
             // dWq/dWk/dWv
-            c.gemm_dev3_async("gemm_tn", d, d, n, cc.dq, lay.xn1, gqd, false)?;
-            c.gemm_dev3_async("gemm_tn", d, d, n, cc.dk, lay.xn1, gkd, false)?;
-            c.gemm_dev3_async("gemm_tn", d, d, n, cc.dv, lay.xn1, gvd, false)?;
+            c.gemm_dw_nn(cc.dq, lay.xn1, gqd, n, d)?;
+            c.gemm_dw_nn(cc.dk, lay.xn1, gkd, n, d)?;
+            c.gemm_dw_nn(cc.dv, lay.xn1, gvd, n, d)?;
             // d_xn1 = dq·Wq^T + dk·Wk^T + dv·Wv^T
             c.gemm_dev3_async("gemm_nn", n, d, d, cc.dq, qd, cc.dxn1, false)?;
             c.gemm_dev3_async("gemm_nn", n, d, d, cc.dk, kd, cc.dxn1, true)?;
@@ -5030,7 +5106,7 @@ pub(crate) fn backward_layers_device_hip(
                         resident_grad_ptr(&g[woo..woo + d * d]),
                     ) else { return Err(Error::msg("attention 梯度未常驻")) };
                     c.up(normbuf, &p[n1o..n1o + d])?;
-                    c.gemm_dev3_async("gemm_tn", d, d, n, dcur_dev, lay.ctx, god, false)?;
+                    c.gemm_dw_nn(dcur_dev, lay.ctx, god, n, d)?;
                     c.gemm_dev3_async("gemm_nn", n, d, d, dcur_dev, od, ac.dctx, false)?;
                     let scale = 1.0f32 / (hd as f32).sqrt();
                     if ac.attn_bf16 {
@@ -5054,9 +5130,9 @@ pub(crate) fn backward_layers_device_hip(
                         )?;
                     }
                     c.rope_dev(ac.dq, ac.dk, cosb, sinb, n, t, nh, hd / 2, d, true)?;
-                    c.gemm_dev3_async("gemm_tn", d, d, n, ac.dq, lay.xn1, gqd, false)?;
-                    c.gemm_dev3_async("gemm_tn", d, d, n, ac.dk, lay.xn1, gkd, false)?;
-                    c.gemm_dev3_async("gemm_tn", d, d, n, ac.dv, lay.xn1, gvd, false)?;
+                    c.gemm_dw_nn(ac.dq, lay.xn1, gqd, n, d)?;
+                    c.gemm_dw_nn(ac.dk, lay.xn1, gkd, n, d)?;
+                    c.gemm_dw_nn(ac.dv, lay.xn1, gvd, n, d)?;
                     c.gemm_dev3_async("gemm_nn", n, d, d, ac.dq, qd, ac.dxn1, false)?;
                     c.gemm_dev3_async("gemm_nn", n, d, d, ac.dk, kd, ac.dxn1, true)?;
                     c.gemm_dev3_async("gemm_nn", n, d, d, ac.dv, vd, ac.dxn1, true)?;
