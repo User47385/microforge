@@ -63,6 +63,10 @@
   同卡基线 988）；设备前/反向、BF16 线性/attention、BF16 激活缓存、向量化 AdamW、sumsq cap。
 - **[2026.12] CUDA 实测**：RTX 3080 Ti 12GB 上 `cuda-check` / `resident-check` / 小模型
   `MFO_DEV_LAYERS=0/1` 对比通过；HIP/ROCm 第一批量已编译，尚未在 AMD 实卡验证。
+- **[2026.12] ROCm 实测（Radeon PRO W7900D 48GB，ROCm 7.2，gfx1100）**：1.7B
+  （d2048/32层/ff5632，batch8×seq256）**2435 tok/s**（3 步稳态，BF16 路径；FP32 基线 1591）。
+  关键适配：gfx1100 上 hipBLAS BF16→F32 仅 10.6T、BF16→BF16 67T，因此 BF16 GEMM/attention
+  先写 BF16 输出再转 F32；attention 反向从 13.6ms/层降到 5.16ms/层。
 - **[2026.12] GPU 真机验证**：AMD Radeon（Rusticl）`gpu-check` 全部 PASS；
   纯 GPU 训练 loss 与 CPU 一致。
 - **[2026.12] 开源**：仓库迁移至 GitHub，MIT License。
@@ -525,8 +529,9 @@ microforge/
   muBLAS BF16 峰值只有 57.2T，而 5000 需要约 50T 有效算力且几乎零非 GEMM 开销。详见下文
   [5000 的差距](#5000-的差距与下一步)；自研 WMMA 5.77T、MUTLASS 最好 32.48T，均未超过 muBLAS。
 - **后端能力不完全对等**：MUSA 有 BF16 线性/attention；CUDA 设备前/反向已移植并在 RTX 3080 Ti
-  验证，但 BF16 GEMM/attention 与 BF16 权重写回尚未移植（当前 FP32）；ROCm/HIP 第一批量仅编译，
-  未上 AMD 卡；Ascend 仍是 MLP/OpenCL 回退。Windows 只验证交叉编译，GPU 未实机跑。
+  验证，但 BF16 GEMM/attention 与 BF16 权重写回尚未移植（当前 FP32）；ROCm/HIP 已在 W7900D 上
+  验证 BF16 路径（2435 tok/s，C=BF16 输出 + F32 转换）；Ascend 仍是 MLP/OpenCL 回退。Windows
+  只验证交叉编译，GPU 未实机跑。
 - **显存/扩展性**：常驻路径把参数、梯度、Adam 状态和 FFN/attention 激活缓存都留在显存；1.7B
   需约 40GB 以上，12GB 卡只能做小模型验证。没有 activation checkpointing / CPU offload / ZeRO；
   分布式是最小数据并行，不支持张量/流水并行，且未与 GPU 常驻路径组合验证。
@@ -686,13 +691,14 @@ MUSA 上的优化按后端拆分：
 | 设备前向/反向（层间 `dcur`、caches、设备 RMSNorm 反向） | 已启用 | 已移植，RTX 3080 Ti 小模型验证 | 已移植，未上 AMD 卡验证 |
 | 向量化 BF16 AdamW、sumsq cap=256 | 已启用 | 已移植，`resident-check` 验证 | 已移植，未上 AMD 卡验证 |
 | 宿主 embedding 并行 | 已启用 | 已共享（optim.rs） | 已共享（optim.rs） |
-| BF16 GEMM | 已启用 | 待移植（cuBLAS Ex） | 待移植（hipBLAS Ex） |
-| BF16 packed attention + 转换缓存 | 已启用 | 待移植 | 待移植 |
+| BF16 GEMM | 已启用（C=f32） | 待移植（cuBLAS Ex） | 已启用（C=bf16 + F32 转换） |
+| BF16 packed attention + 转换缓存 | 已启用 | 待移植 | 已启用（W7900D 验证） |
 
-CUDA/HIP 的 BF16 GEMM/attention 需要接 `cublasGemmEx`/`cublasGemmStridedBatchedEx` 和
-`hipblasGemmEx`/`hipblasGemmStridedBatchedEx`（以及新的 BF16 权重副本、AdamW 写回 wb）。CUDA
-第一批量已在 RTX 3080 Ti 上验证；BF16 部分和 HIP/ROCm 的数值验证仍需 NVIDIA/AMD 卡，因此没有
-改默认路径。
+CUDA 的 BF16 GEMM/attention 还需要接 `cublasGemmEx`/`cublasGemmStridedBatchedEx`（以及新的
+BF16 权重副本、AdamW 写回 wb），目前 CUDA 仍为 FP32；HIP/ROCm 已完成 BF16 GEMM、packed
+attention、`wb` 与写回，并在 Radeon PRO W7900D 上验证。注意 gfx1100 上 `hipblasGemmEx` 的
+BF16→F32 输出很慢（约 10.6T），BF16→BF16 约 67T，因此 HIP 路径采用“BF16 输出 + F32 转换”；
+`MFO_HIP_BF16=0` 可回退 FP32。
 
 `MFO_DEV_LAYERS=0` 可在三个后端上强制回退旧的逐层宿主路径；`MFO_DEV_FWD=0` 只回退前向。
 
