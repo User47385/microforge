@@ -3550,8 +3550,9 @@ pub(crate) fn bwd_w_from_dlogits(gw: &mut [f32], xh: &[f32], n: usize, vocab: us
         None => return false,
     };
     let DSlot(dl, _, _, _) = slot;
+    let add = !crate::transformer::fresh_grads();
     with_ctx(|c| unsafe {
-        c.gemm_dev_a_host_b("gemm_tn", vocab, d, n, dl, xh, gdev, false)
+        c.gemm_dev_a_host_b("gemm_tn", vocab, d, n, dl, xh, gdev, add)
     })
     .and_then(|r| r.ok())
     .is_some()
@@ -5137,6 +5138,7 @@ pub(crate) fn backward_layers_device_hip(
     let nh = cfg.n_heads;
     let hd = d / nh;
     let layers = cfg.n_layers;
+    let add_w = !crate::transformer::fresh_grads();
     let specs = crate::transformer::tensor_specs(cfg);
     let mut offs: HashMap<String, usize> = HashMap::new();
     for s in &specs {
@@ -5194,7 +5196,7 @@ pub(crate) fn backward_layers_device_hip(
                         resident_grad_ptr(&g[w3o..w3o + f * d]),
                         resident_grad_ptr(&g[w2o..w2o + d * f]),
                     ) else { return Err(Error::msg("FFN 梯度未常驻")) };
-                    c.gemm_dev3_async("gemm_tn", d, f, n, dcur_dev, lay.h, g2d, false)?;
+                    c.gemm_dev3_async("gemm_tn", d, f, n, dcur_dev, lay.h, g2d, add_w)?;
                     c.gemm_dev3_async("gemm_nn", n, f, d, dcur_dev, w2d, fc.dffn, false)?;
                     let total = n * f;
                     let mut gp = lay.gate;
@@ -5212,8 +5214,8 @@ pub(crate) fn backward_layers_device_hip(
                         &mut nn as *mut i64 as *mut c_void,
                     ];
                     c.launch_raw("silu_bwd_k", &mut args, ((total as u64 + 255) / 256).min(4096) as u32, 256)?;
-                    c.gemm_dev3_async("gemm_tn", f, d, n, fc.dgate, lay.xn2, g1d, false)?;
-                    c.gemm_dev3_async("gemm_tn", f, d, n, fc.dup, lay.xn2, g3d, false)?;
+                    c.gemm_dev3_async("gemm_tn", f, d, n, fc.dgate, lay.xn2, g1d, add_w)?;
+                    c.gemm_dev3_async("gemm_tn", f, d, n, fc.dup, lay.xn2, g3d, add_w)?;
                     c.gemm_dev3_async("gemm_nn", n, d, f, fc.dgate, w1d, fc.tmp, false)?;
                     c.gemm_dev3_async("gemm_nn", n, d, f, fc.dup, w3d, fc.tmp, true)?;
                     let mut xp = lay.xmid;
@@ -5275,7 +5277,7 @@ pub(crate) fn backward_layers_device_hip(
                         resident_grad_ptr(&g[wvo..wvo + d * d]),
                         resident_grad_ptr(&g[woo..woo + d * d]),
                     ) else { return Err(Error::msg("attention 梯度未常驻")) };
-                    c.gemm_dev3_async("gemm_tn", d, d, n, dcur_dev, lay.ctx, god, false)?;
+                    c.gemm_dev3_async("gemm_tn", d, d, n, dcur_dev, lay.ctx, god, add_w)?;
                     c.gemm_dev3_async("gemm_nn", n, d, d, dcur_dev, od, ac.dctx, false)?;
                     let scale = 1.0f32 / (hd as f32).sqrt();
                     if ac.attn_bf16 {
@@ -5299,9 +5301,9 @@ pub(crate) fn backward_layers_device_hip(
                         )?;
                     }
                     c.rope_dev(ac.dq, ac.dk, cosb, sinb, n, t, nh, hd / 2, d, true)?;
-                    c.gemm_dev3_async("gemm_tn", d, d, n, ac.dq, lay.xn1, gqd, false)?;
-                    c.gemm_dev3_async("gemm_tn", d, d, n, ac.dk, lay.xn1, gkd, false)?;
-                    c.gemm_dev3_async("gemm_tn", d, d, n, ac.dv, lay.xn1, gvd, false)?;
+                    c.gemm_dev3_async("gemm_tn", d, d, n, ac.dq, lay.xn1, gqd, add_w)?;
+                    c.gemm_dev3_async("gemm_tn", d, d, n, ac.dk, lay.xn1, gkd, add_w)?;
+                    c.gemm_dev3_async("gemm_tn", d, d, n, ac.dv, lay.xn1, gvd, add_w)?;
                     c.gemm_dev3_async("gemm_nn", n, d, d, ac.dq, qd, ac.dxn1, false)?;
                     c.gemm_dev3_async("gemm_nn", n, d, d, ac.dk, kd, ac.dxn1, true)?;
                     c.gemm_dev3_async("gemm_nn", n, d, d, ac.dv, vd, ac.dxn1, true)?;

@@ -2340,6 +2340,12 @@ impl Transformer {
         FRESH_GRADS.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Gradient accumulation: after the first micro-batch, norm gradients and
+    /// embedding scatter-adds must accumulate rather than overwrite.
+    pub fn mark_accumulating(&mut self) {
+        FRESH_GRADS.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
     #[allow(dead_code)]
     pub fn scale_grads(&mut self, scale: f32) {
         let n = self.grads.len();

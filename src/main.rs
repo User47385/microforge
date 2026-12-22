@@ -39,6 +39,8 @@ mod menu;
 mod mlp;
 mod optim;
 mod platform;
+mod asm_kernels;
+mod large_model;
 mod stream_encode;
 mod priority;
 mod protocol;

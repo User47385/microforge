@@ -188,6 +188,7 @@ pub fn dispatch(cmd: &str, args: &[String]) -> Result<()> {
         "corpus-info" => crate::llm_cli::corpus_info(args),
         "dedup" => crate::llm_cli::dedup(args),
         "lm-train" => cmd_lm_train(args),
+        "lm-plan" | "plan" => cmd_lm_plan(args),
         "gpu-check" => gpu_check(args),
         "hip-check" | "rocm-check" => hip_check(args),
         "cuda-check" | "nvidia-check" => cuda_check(args),
@@ -485,6 +486,23 @@ pub(crate) fn setup_gpu_only() -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn cmd_lm_plan(args: &[String]) -> Result<()> {
+    let a = ArgMap::parse(args)?;
+    let opts = crate::large_model::PlanOptions {
+        target: crate::text_train::parse_size(a.req("params")?)?,
+        vocab: a.usize_or("vocab", 32000)?,
+        world: a.usize_or("world-size", 1)?,
+        tp: a.usize_or("tp", 1)?,
+        pp: a.usize_or("pp", 1)?,
+        zero: a.usize_or("zero", 0)? as u8,
+        batch: a.usize_or("batch", 1)?,
+        seq: a.usize_or("seq", 2048)?,
+        gpu_mem_gb: a.f32_or("gpu-mem-gb", 48.0)? as f64,
+    };
+    print!("{}", crate::large_model::format_plan(&opts)?);
+    Ok(())
+}
+
 pub(crate) fn cmd_lm_train(args: &[String]) -> Result<()> {
     let a = ArgMap::parse(args)?;
     let bpe = PathBuf::from(a.req("bpe")?);
@@ -517,6 +535,7 @@ pub(crate) fn cmd_lm_train(args: &[String]) -> Result<()> {
         seq_len: a.usize_or("seq", 64)?,
         max_seq: a.usize_or("max-seq", 512)?,
         batch_size: a.usize_or("batch", 8)?,
+        grad_accum: a.usize_or("grad-accum", 1)?,
         workers: a.usize_or("workers", crate::kernels::loader_workers())?,
         steps: a.u64_or("steps", 1000)?,
         lr: a.f32_or("lr", 3e-4)?,
@@ -659,10 +678,13 @@ Transformer LM（P1，CPU 参考实现）:
   lm-train  --bpe runs/corpus.bpe --data runs/corpus.bin --ckpt runs/lm.mflm
             [--params 1M]   # 也可用 K/M/B 指定目标参数量（1K=1000，1M=1e6，1B=1e9）
             [--d-model 128] [--heads 4] [--layers 2] [--d-ff 512]
-            [--seq 64] [--max-seq 512] [--batch 8] [--workers 自动=核心数]
+            [--seq 64] [--max-seq 512] [--batch 8] [--grad-accum 1] [--workers 自动=核心数]
             [--steps 1000] [--lr 3e-4] [--weight-decay 0.1] [--grad-clip 1.0]
             [--warmup 50] [--save-every 200] [--tie-embeddings] [--resume]
             [--IAcceptNoAutoSave]   # Ctrl+C 自动保存进度；此开关关闭自动保存
+  lm-plan   --params 500B [--vocab 32000] [--world-size 1] [--tp 1] [--pp 1]
+            [--zero 0..3] [--batch 1] [--seq 2048] [--gpu-mem-gb 48]
+            # 大模型显存/卡数核算；500B 单机 48GB 必然放不下
   lm-generate --ckpt runs/lm.mflm --bpe runs/corpus.bpe --text "..." 
             [--max-new 64] [--temperature 0.8] [--top-k 40] [--tokens-only]
   chat      --ckpt runs/lm.mflm --bpe runs/corpus.bpe

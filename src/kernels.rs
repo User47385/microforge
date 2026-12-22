@@ -520,13 +520,11 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        if avx512simd::have() {
-            return unsafe { avx512simd::dot(a, b) };
-        }
-        if x86simd::have() {
-            return unsafe { x86simd::dot(a, b) };
-        }
+        // Hand-written AVX2+FMA / AVX-512F assembly with runtime dispatch and
+        // a scalar fallback inside asm_kernels.  Keep the NEON path above.
+        return crate::asm_kernels::dot_f32(a, b);
     }
+    #[allow(unreachable_code)]
     scalar_dot(a, b)
 }
 
@@ -648,9 +646,7 @@ pub fn dot8(w: &[f32], x: &[&[f32]; 8]) -> [f32; 8] {
 pub fn sumsq_f64(v: &[f32]) -> f64 {
     #[cfg(target_arch = "x86_64")]
     {
-        if x86simd::have() {
-            return unsafe { x86simd::sumsq_f64(v) };
-        }
+        return crate::asm_kernels::sumsq_f64(v);
     }
     let mut acc = 0.0f64;
     for &x in v {
@@ -697,11 +693,10 @@ pub fn scaled_add(dst: &mut [f32], scale: f32, src: &[f32]) {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        if x86simd::have() {
-            unsafe { x86simd::scaled_add(dst, scale, src) };
-            return;
-        }
+        crate::asm_kernels::scaled_add_f32(dst, scale, src);
+        return;
     }
+    #[allow(unreachable_code)]
     for i in 0..src.len() {
         dst[i] += scale * src[i];
     }
@@ -956,11 +951,10 @@ pub fn mul_assign(dst: &mut [f32], scale: f32, src: &[f32]) {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        if x86simd::have() {
-            unsafe { x86simd::mul_assign(dst, scale, src) };
-            return;
-        }
+        crate::asm_kernels::mul_assign_f32(dst, scale, src);
+        return;
     }
+    #[allow(unreachable_code)]
     for i in 0..src.len() {
         dst[i] = scale * src[i];
     }

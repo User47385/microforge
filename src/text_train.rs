@@ -177,6 +177,7 @@ pub fn run(opts: &TextTrainOptions) -> Result<()> {
         seq_len,
         max_seq,
         batch_size: opts.batch_size,
+        grad_accum: 1,
         workers: opts.workers,
         steps: opts.steps,
         lr: opts.lr,
@@ -197,8 +198,13 @@ pub fn run(opts: &TextTrainOptions) -> Result<()> {
 pub(crate) fn derive_config(vocab: usize, target: usize) -> (usize, usize, usize, usize, usize) {
     const D: &[usize] = &[
         64, 128, 192, 256, 320, 384, 512, 640, 768, 1024, 1280, 1536, 2048,
+        3072, 4096, 6144, 8192, 12288, 16384, 24576,
     ];
-    const L: &[usize] = &[2, 4, 6, 8, 12, 16, 24];
+    // Large layer counts are needed for multi-hundred-billion targets when
+    // d_model is capped at a realistic width (e.g. 500B ~= d16384 x 116).
+    const L: &[usize] = &[
+        2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 80, 96, 116, 128, 160, 192, 256,
+    ];
     let mut best = (64usize, 2usize, usize::MAX);
     let mut best_diff = usize::MAX;
     for &layers in L {

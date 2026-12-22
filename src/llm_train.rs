@@ -29,6 +29,8 @@ pub struct LmTrainOptions {
     pub seq_len: usize,
     pub max_seq: usize,
     pub batch_size: usize,
+    /// Number of micro-batches accumulated into one optimizer step.
+    pub grad_accum: usize,
     pub workers: usize,
     pub steps: u64,
     pub lr: f32,
@@ -57,8 +59,8 @@ impl LmTrainOptions {
         if !self.data.is_file() {
             return Err(Error::msg(format!("语料 {} 不存在", self.data.display())));
         }
-        if self.batch_size == 0 || self.seq_len < 2 || self.workers == 0 {
-            return Err(Error::msg("batch/seq/workers 必须有效（seq>=2）"));
+        if self.batch_size == 0 || self.grad_accum == 0 || self.seq_len < 2 || self.workers == 0 {
+            return Err(Error::msg("batch/grad-accum/seq/workers 必须有效（seq>=2）"));
         }
         if self.max_seq < self.seq_len {
             return Err(Error::msg("max-seq 不能小于 seq"));
@@ -197,8 +199,8 @@ pub fn train(opts: &LmTrainOptions) -> Result<()> {
         opts.workers
     );
     println!(
-        "训练 +{} step: lr={} wd={} clip={} warmup={}",
-        opts.steps, opts.lr, opts.weight_decay, opts.grad_clip, opts.warmup
+        "训练 +{} step: lr={} wd={} clip={} warmup={} grad_accum={}",
+        opts.steps, opts.lr, opts.weight_decay, opts.grad_clip, opts.warmup, opts.grad_accum
     );
 
     let auto_save_on_interrupt = !opts.accept_no_autosave;
@@ -210,11 +212,10 @@ pub fn train(opts: &LmTrainOptions) -> Result<()> {
     let mut tokens_seen = 0u64;
     let mut best = best_loss;
     let mut interrupted = false;
+    let accum = opts.grad_accum.max(1);
+    let eff_batch = opts.batch_size * accum;
     for i in 0..opts.steps {
         let step = start_step + i + 1;
-        let batch = loader.next_batch()?;
-        debug_assert_eq!(batch.batch_size, opts.batch_size);
-        debug_assert_eq!(batch.seq_len, train_seq);
         let tz = std::time::Instant::now();
         net.zero_grads_fast();
         if resident {
@@ -227,13 +228,25 @@ pub fn train(opts: &LmTrainOptions) -> Result<()> {
             }
         }
         let t_zero = tz.elapsed();
-        // One fused pass over the whole batch: forward + backward for all
-        // sequences at once, gradients accumulated as the sum over the batch.
+        // Gradient accumulation: micro-batch 0 overwrites gradients, later
+        // micro-batches add into them.  The optimizer sees the sum and scales
+        // by 1/(batch*accum), while clipping uses the mean gradient norm.
         let tl = std::time::Instant::now();
-        let loss =
-            net.loss_and_backward_batch(&batch.input, &batch.target, opts.batch_size, train_seq)?;
+        let mut loss_sum = 0.0f32;
+        for m in 0..accum {
+            let batch = loader.next_batch()?;
+            debug_assert_eq!(batch.batch_size, opts.batch_size);
+            debug_assert_eq!(batch.seq_len, train_seq);
+            if m > 0 {
+                net.mark_accumulating();
+            }
+            loss_sum += net.loss_and_backward_batch(
+                &batch.input, &batch.target, opts.batch_size, train_seq,
+            )?;
+        }
+        let loss = loss_sum;
         let t_loss = tl.elapsed();
-        let inv = 1.0f32 / opts.batch_size as f32;
+        let inv = 1.0f32 / eff_batch as f32;
         opt.lr = cosine_lr(opts.lr, step, opts.warmup, start_step + opts.steps);
         let to = std::time::Instant::now();
         let norm = if resident {
@@ -242,8 +255,9 @@ pub fn train(opts: &LmTrainOptions) -> Result<()> {
             let dev_norm = crate::gpu::hip::resident_grad_norm();
             let gnorm_t = tg.elapsed();
             let total = ((host_norm as f64).powi(2) + (dev_norm as f64).powi(2)).sqrt() as f32;
-            let clip = if total > opts.grad_clip && total > 0.0 {
-                opts.grad_clip / total
+            let norm = total / accum as f32;
+            let clip = if norm > opts.grad_clip && norm > 0.0 {
+                opts.grad_clip / norm
             } else {
                 1.0
             };
@@ -268,9 +282,12 @@ pub fn train(opts: &LmTrainOptions) -> Result<()> {
             if std::env::var_os("MFO_TIME").is_some() {
                 eprintln!("[time] gnorm {gnorm_t:?} hostopt {host_opt:?} devopt {dev_opt:?}");
             }
-            total
+            norm
         } else {
-            opt.step_pre_scaled(&mut net.params, &net.grads, Some(opts.grad_clip), inv)?
+            let norm_sum = opt.step_pre_scaled(
+                &mut net.params, &net.grads, Some(opts.grad_clip * accum as f32), inv,
+            )?;
+            norm_sum / accum as f32
         };
         #[cfg(feature = "gpu")]
         crate::gpu::gemm::bump_param_generation();
@@ -278,8 +295,8 @@ pub fn train(opts: &LmTrainOptions) -> Result<()> {
         if std::env::var_os("MFO_TIME").is_some() {
             eprintln!("[time] zero {t_zero:?} lossbwd {t_loss:?} opt {t_opt:?}");
         }
-        tokens_seen += (opts.batch_size * train_seq) as u64;
-        let avg_loss = loss / opts.batch_size as f32;
+        tokens_seen += (eff_batch * train_seq) as u64;
+        let avg_loss = loss / eff_batch as f32;
         if avg_loss < best {
             best = avg_loss;
         }

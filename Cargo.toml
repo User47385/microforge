@@ -1,6 +1,6 @@
 [package]
 name = "microforge"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2021"
 description = "Rust micrograd-style autograd + flat MLP + vendor-neutral GPU (NVIDIA CUDA / MUSA) + custom-protocol distributed training"
 license = "MIT"

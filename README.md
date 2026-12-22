@@ -5,7 +5,7 @@
 [![Rust](https://img.shields.io/badge/rust-std--only-orange)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-lightgrey)]()
-[![Version](https://img.shields.io/badge/version-2.0.0-blue)]()
+[![Version](https://img.shields.io/badge/version-2.0.1-blue)]()
 [![Dependencies](https://img.shields.io/badge/dependencies-zero-brightgreen)]()
 
 `microforge` 是一个**零第三方 crate** 的深度学习训练框架：自动微分、MLP、Transformer LM、
@@ -52,6 +52,11 @@
 
 ## 新闻
 
+- **[2026.12] v2.0.1**（[GitHub Release](https://github.com/User47385/microforge/releases/tag/v2.0.1)）：
+  **梯度累积 + 手写 x86-64 汇编 + 500B 资源规划**。`--grad-accum N` 让 batch16 的有效 batch 变为
+  `16×N`（N=4 时 W7900D 稳态约 **4550 tok/s**，单步 4290）；手写 AVX2+FMA/AVX-512F 汇编已接入
+  `dot`/`sumsq_f64`/`scaled_add`/`mul_assign`（10/10 测试通过）；`lm-plan` 可估算 500B 形状与显存。
+  ZeRO/TP/PP 与 MoE 尚在 WIP，不包含在本版本。
 - **[2026.12] v2.0.0**（[GitHub Release](https://github.com/User47385/microforge/releases/tag/v2.0.0)）：
   **ROCm/HIP 原生 resident 训练与 BF16 优化**——Radeon PRO W7900D 48GB（ROCm 7.2.4 / gfx1100）上
   1.7B（d2048/32层/ff5632，batch8×seq256）batch8 三步累计 **2731 tok/s**（稳态约 3840），
@@ -231,7 +236,42 @@ mforge --no-admin lm-train --bpe corpus.bpe --data corpus.bin --ckpt runs/lm.mfl
 `--params` 支持 `K`/`M`/`B` 单位（十进制：`1K=1000`、`1M=1e6`、`1B=1e9`，也支持小数如 `1.5M`）。
 该参数会覆盖 `--d-model` / `--heads` / `--layers` / `--d-ff`；启动时会打印目标参数量与推导出的
 实际形状。交互式菜单（训练 Transformer LM）也会询问“模型参数量”，直接回车表示手动填写各维度。
-`train-txt --params` 同样支持这些单位。
+`train-txt --params` 同样支持这些单位。大模型推导范围已扩展到 `d_model` 最高 24576、`layers` 最高 256；
+例如 500B 目标（vocab 32000）会推导为约 `d_model=16384 / heads=256 / layers=116 / d_ff=65536`。
+
+### 梯度累积（--grad-accum）
+
+`--grad-accum N` 让一个优化器 step 消费 N 个 micro-batch：第 0 个 micro-batch 覆盖梯度，后续
+micro-batch 累加；裁剪使用平均 gnorm，更新使用 `1/(batch*N)`，学习率/step 语义不变。有效 batch =
+`batch × N`，显存不变。HIP resident 的 dW 与 output-head 路径已接入；非 resident/CPU 走
+`fresh_grads` 逻辑。CUDA/MUSA resident 的 dW 覆盖路径尚未接入梯度累积。
+
+```bash
+# 有效 batch 32；W7900D 上 batch16+accum2 稳态约 4460 tok/s，accum4 约 4550 tok/s
+mforge --no-admin lm-train ... --batch 16 --grad-accum 4
+```
+
+### 500B 级模型资源规划（lm-plan）
+
+500B 参数在单张 48GB W7900D（甚至单机 8 卡）上物理放不下：仅训练状态（BF16 权重 + F32 master +
+F32 梯度 + BF16 Adam m/v）约 **14 bytes/param ≈ 7TB**，还没算激活。用 `lm-plan` 可以按
+TP/PP/ZeRO 与 batch×seq 估算每卡状态、激活和所需卡数：
+
+```bash
+# 500B, 1 micro-batch, seq 4096, 1024 卡（tp8×pp8×dp16）ZeRO-3 估算
+mforge --no-admin lm-plan --params 500B --vocab 32000   --world-size 1024 --tp 8 --pp 8 --zero 3 --batch 1 --seq 4096 --gpu-mem-gb 48
+```
+
+估算输出（激活按 1.7B 实机 168KiB/token/layer 校准，未启用 activation checkpointing）：
+
+- 每卡训练状态约 6.8GB、激活约 10.3GB，合计约 17.1GB，可放入 48GB；
+- 但需要 **约 1024 卡**；即使只按状态 7TB 算，也至少需要约 150 张 48GB 卡；
+- 8 卡单机（384GB）或当前 1TB 内存单机无法承载 500B 训练；实际需要多机多卡 + ZeRO-3/TP/PP +
+  activation checkpointing。
+- 当前 1.7B/48GB 单卡实测：batch8 稳态约 3780 tok/s，batch16 稳态约 4290 tok/s，batch16+accum4
+  稳态约 4550 tok/s。`500B` 是框架能力目标/规划，不是本机实测结果。
+
+`lm-plan` 的激活是工程近似；真实 500B 训练还需要多节点通信与显存 profiling。
 
 | 参数 | 说明 | 默认 |
 |---|---|---|
@@ -241,7 +281,8 @@ mforge --no-admin lm-train --bpe corpus.bpe --data corpus.bin --ckpt runs/lm.mfl
 | `--layers` | 层数 | 2 |
 | `--d-ff` | FFN 中间维度 | 512 |
 | `--seq` / `--max-seq` | 训练序列长度 / KV 上限 | 64 / 512 |
-| `--batch` | 每步序列数 | 8 |
+| `--batch` | 每个 micro-batch 的序列数 | 8 |
+| `--grad-accum` | 梯度累积 micro-batch 数（有效 batch = batch × N；HIP/CPU 路径） | 1 |
 | `--workers` | 数据预取线程 | 自动 |
 | `--tie-embeddings` | 输出投影与 embedding 共享权重 | 关 |
 | `--resume` | 从 checkpoint 续训 | 关 |
@@ -257,6 +298,23 @@ MFO_TIME=1 mforge --no-admin lm-train ...
 
 ---
 
+## 梯度累积、手写汇编与 500B 规划（v2.0.1）
+
+- **梯度累积**：`--grad-accum N` 已接入 `lm-train`；有效 batch = `batch × N`。W7900D batch16+accum4
+  实测稳态约 **4550 tok/s**（单步 4290），loss/gnorm 正常、显存不增加。当前对 HIP resident 与
+  CPU/host 路径生效；CUDA/MUSA resident 的 dW 覆盖路径尚未接入。
+- **手写 x86-64 汇编**（`src/asm_kernels.rs`，已接入 `src/kernels.rs` 的 `dot`/`sumsq_f64`/
+  `scaled_add`/`mul_assign` x86_64 分支）：AVX2+FMA 与可选 AVX-512F；运行期特性检测 + 标量回退，
+  aarch64 仍走 NEON。本机（AMD E2-9010，2 vCPU，无 AVX-512F）实际走 `avx2+fma`，10/10 asm 测试通过；
+  16K f32 dot 约 4.8µs（标量 82µs）。GPU 主路径仍用 HIP kernel；汇编只加速 CPU 回退/数据管线。
+- **500B 规划**：`lm-plan` 支持 500B 形状推导（例如 d=16384/layers=116/ff=65536）和
+  ZeRO/TP/PP 显存核算（仅规划，不含训练实现）。500B 训练状态约 7TB，需要多机多卡；当前 1 张 48GB
+  W7900D 和 1TB 内存单机不可能训练 500B。
+- **未包含在 v2.0.1 的 WIP**：MoE 架构、ZeRO-1 优化器、TP/PP 主路径集成。这些代码保留在开发分支/
+  备份中，尚未达到发布标准。
+
+---
+
 ## GPU 加速
 
 ### 后端矩阵
@@ -266,7 +324,7 @@ MFO_TIME=1 mforge --no-admin lm-train ...
 | AMD / NVIDIA / Intel（核显与独显） | OpenCL（手写 FFI，运行时选平台/设备） | 旧通用路径；Transformer 训练可用 |
 | NVIDIA | CUDA Driver API + NVRTC + cuBLAS（`MFO_GPU_BACKEND=cuda`） | **原生 resident Transformer**；设备前/反向已移植并在 RTX 3080 Ti 小模型验证；线性/attention 仍 FP32，BF16 待移植 |
 | 摩尔线程 MUSA | MUSA Driver API + MTRTC + muBLAS（`MFO_GPU_BACKEND=musa`） | **原生 resident Transformer**；BF16 线性/attention；S4000 1.7B 实测 2100 tok/s |
-| AMD ROCm/HIP | HIP + hipBLAS（`MFO_GPU_BACKEND=hip`） | **原生 resident Transformer + BF16**；Radeon PRO W7900D 48GB 实测 batch8 稳态约 3840 tok/s、batch16 稳态约 4335 tok/s；`MFO_HIP_BF16=0` 回退 FP32 |
+| AMD ROCm/HIP | HIP + hipBLAS（`MFO_GPU_BACKEND=hip`） | **原生 resident Transformer + BF16**；Radeon PRO W7900D 48GB 实测 batch8 稳态约 3840 tok/s、batch16 稳态约 4290 tok/s、batch16+accum4 约 4550 tok/s；`MFO_HIP_BF16=0` 回退 FP32 |
 | 昇腾 Ascend | `libascendcl.so` + 预编译算子 | MLP/OpenCL 回退；尚无原生 resident Transformer 验证 |
 | CPU | AVX2/FMA，AVX-512（自校验后启用），NEON | 全功能，默认回退路径 |
 
@@ -525,7 +583,7 @@ microforge/
 
 ## 状态与局限
 
-v2.0.0 已发布，项目仍在快速迭代；以下边界请在评估/生产使用前确认：
+v2.0.1 已发布，项目仍在快速迭代；以下边界请在评估/生产使用前确认：
 
 - **性能目标未达成**：MUSA S4000 1.7B 当前 **2100 tok/s**（5 步平均）；ROCm W7900D 当前
   **batch8 稳态约 3840 tok/s、batch16 稳态约 4335 tok/s**；两者目标 5000 均未达成。MUSA 受
@@ -549,7 +607,7 @@ v2.0.0 已发布，项目仍在快速迭代；以下边界请在评估/生产使
 - **模型/功能范围**：只覆盖 Transformer LM（RMSNorm / RoPE / 因果 MHA / SwiGLU），没有 LLaMA
   变体、MoE、预训练权重发布；f16/AMP 只做自检探测，没有默认接入训练；GGUF 的 IQ 量化是简化
   最近邻搜索，`IQ2_X` 实际落到 `IQ2_XS`。
-- **构建/文档**：v2.0.0 为当前发布版，无 CI；Windows 交叉编译需手动补 `.toolchain/mingw-extra`
+- **构建/文档**：v2.0.1 为当前发布版，无 CI；Windows 交叉编译需手动补 `.toolchain/mingw-extra`
   的 `libgcc` 路径；Linux GPU 版依赖厂商驱动，musl 单文件固定 CPU-only。aarch64 本次未重建，
   macOS 不支持。旧 CPU 基准不代表现代云硬件；本文性能数据以 S4000 / RTX 3080 Ti / Radeon
   PRO W7900D 实测为准。
